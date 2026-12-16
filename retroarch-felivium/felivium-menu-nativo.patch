@@ -1,0 +1,898 @@
+diff --git a/gfx/gfx_widgets.c b/gfx/gfx_widgets.c
+index 17d4b94..fdf06df 100644
+--- a/gfx/gfx_widgets.c
++++ b/gfx/gfx_widgets.c
+@@ -15,6 +15,8 @@
+  *  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <stdlib.h>
++
+ #include <retro_miscellaneous.h>
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -1564,6 +1566,12 @@ void gfx_widgets_frame(void *data)
+    p_dispwidget->gfx_widgets_frame_count++;
+ 
+ #ifdef HAVE_MENU
++   /* The menu may render faster than the core while gameplay is paused.
++    * Keep the counter on gameplay, not on the menu rendering loop. */
++   if ((video_info->menu_st_flags & MENU_ST_FLAG_ALIVE)
++         && string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1"))
++      fps_show = false;
++
+    /* If menu screensaver is active, draw nothing */
+    if (menu_screensaver_active)
+       return;
+@@ -1699,14 +1707,25 @@ void gfx_widgets_frame(void *data)
+          ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE)
+          : p_dispwidget->gfx_widgets_status_text;
+ 
+-      int txt_width        = font_driver_get_message_width(
+-            p_dispwidget->gfx_widget_fonts.regular.font,
++      /* Use the existing small, cached font for Felivium's standalone FPS
++       * badge. Keep the upstream widget unchanged for other sessions or when
++       * memory/frame/core info is selected together with the FPS counter. */
++      bool compact_fps      = fps_show && !framecount_show && !memory_show
++         && !core_status_msg_show && p_dispwidget->gfx_widget_fonts.msg_queue.font
++         && string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1");
++      gfx_widget_font_data_t *status_font = compact_fps
++         ? &p_dispwidget->gfx_widget_fonts.msg_queue
++         : &p_dispwidget->gfx_widget_fonts.regular;
++      unsigned pad         = compact_fps
++         ? (unsigned)(status_font->line_height * 0.28f + 0.5f)
++         : p_dispwidget->simple_widget_padding;
++      unsigned badge_height = compact_fps
++         ? status_font->line_height + pad
++         : p_dispwidget->simple_widget_height;
++      int txt_width        = font_driver_get_message_width(status_font->font,
+             txt, strlen(txt), 1.0f);
+-      int total_width       = txt_width
+-         + p_dispwidget->simple_widget_padding * 2;
+-
+-      int status_txt_x     = top_right_x_advance
+-         - p_dispwidget->simple_widget_padding - txt_width;
++      int total_width      = txt_width + pad * 2;
++      int status_txt_x     = top_right_x_advance - pad - txt_width;
+       /* Ensure that left hand side of text does
+        * not bleed off the edge of the screen */
+       if (status_txt_x < 0)
+@@ -1722,18 +1741,17 @@ void gfx_widgets_frame(void *data)
+             top_right_x_advance - total_width,
+             0,
+             total_width,
+-            p_dispwidget->simple_widget_height,
++            badge_height,
+             video_width,
+             video_height,
+             p_dispwidget->backdrop_orig,
+             NULL
+             );
+ 
+-      gfx_widgets_draw_text(&p_dispwidget->gfx_widget_fonts.regular,
++      gfx_widgets_draw_text(status_font,
+             txt,
+             status_txt_x,
+-            p_dispwidget->simple_widget_height / 2.0f
+-            + p_dispwidget->gfx_widget_fonts.regular.line_centre_offset,
++            badge_height / 2.0f + status_font->line_centre_offset,
+             video_width, video_height,
+             TEXT_COLOR_INFO,
+             TEXT_ALIGN_LEFT,
+diff --git a/menu/drivers/ozone.c b/menu/drivers/ozone.c
+index 2c26c12..285afb4 100644
+--- a/menu/drivers/ozone.c
++++ b/menu/drivers/ozone.c
+@@ -18,6 +18,8 @@
+  *  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <stdlib.h>
++
+ #include <retro_miscellaneous.h>
+ #include <retro_inline.h>
+ 
+@@ -9022,6 +9024,15 @@ static enum menu_action ozone_parse_menu_entry_action(
+ }
+ 
+ /* Menu entry action callback */
++/* Never fall through to a parent settings/playlist menu when browsing the
++ * branded quick panel. Stock sessions and confirmation dialogs are untouched. */
++static bool ozone_felivium_list(const ozone_handle_t *ozone, const file_list_t *list)
++{
++   return (ozone->flags2 & OZONE_FLAG2_IS_QUICK_MENU)
++         && string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1")
++         && list && list->size && string_is_equal(list->list[0].path, "Retomar");
++}
++
+ static int ozone_menu_entry_action(
+       void *userdata,
+       menu_entry_t *entry,
+@@ -9034,14 +9045,37 @@ static int ozone_menu_entry_action(
+    settings_t *settings        = config_get_ptr();
+    menu_entry_t *entry_ptr     = entry;
+    size_t selection            = i;
++   enum menu_action new_action;
++   size_t new_selection;
++   if (string_is_equal(getenv("FELIVIUM_UI_FOCO"), "1")
++         && !(ozone->flags & OZONE_FLAG_SHOULD_DRAW_MSGBOX)
++         && !menu_input_dialog_get_display_kb()
++         && ozone_felivium_list(ozone, MENU_LIST_GET_SELECTION(menu_st->entries.list, 0)))
++   {
++      switch (action)
++      {
++         case MENU_ACTION_CANCEL:
++            command_event(CMD_EVENT_RESUME, NULL);
++            return 0;
++         case MENU_ACTION_INFO:
++         case MENU_ACTION_SEARCH:
++         case MENU_ACTION_SCAN:
++         case MENU_ACTION_SELECT:
++         case MENU_ACTION_CYCLE_THUMBNAIL_PRIMARY:
++         case MENU_ACTION_CYCLE_THUMBNAIL_SECONDARY:
++            return 0;
++         default:
++            break;
++      }
++   }
+    /* Process input action */
+-   enum menu_action new_action = ozone_parse_menu_entry_action(ozone,
++   new_action = ozone_parse_menu_entry_action(ozone,
+          settings->bools.menu_navigation_wraparound_enable,
+          settings->bools.ozone_collapse_sidebar,
+          action);
+    /* Check whether current selection has changed
+     * (due to automatic on screen entry selection...) */
+-   size_t new_selection        = menu_st->selection_ptr;
++   new_selection               = menu_st->selection_ptr;
+ 
+    if (new_selection != selection)
+    {
+@@ -11947,6 +11981,106 @@ static void ozone_messagebox_fadeout_cb(void *userdata)
+    ozone->flags                 &= ~OZONE_FLAG_SHOULD_DRAW_MSGBOX;
+ }
+ 
++/* Only the in-game Felivium list uses this panel. Navigation, capture,
++ * SRAM flush, notifications and native dialog callbacks are owned by Ozone. */
++static bool ozone_draw_felivium_pause(
++      ozone_handle_t *ozone, struct menu_state *menu_st,
++      settings_t *settings, gfx_display_t *p_disp, void *userdata,
++      unsigned width, unsigned height)
++{
++   static const struct {
++      enum msg_hash_enums kind;
++      const char *text;
++   } labels[] = {
++      { MENU_ENUM_LABEL_RESUME_CONTENT, "Retomar" },
++      { MENU_ENUM_LABEL_SAVE_STATE, "Salvar estado" },
++      { MENU_ENUM_LABEL_LOAD_STATE, "Carregar estado" },
++      { MENU_ENUM_LABEL_FPS_SHOW, "Contador de FPS" },
++      { MENU_ENUM_LABEL_TAKE_SCREENSHOT, "Capturar tela" },
++      { MENU_ENUM_LABEL_DISK_OPTIONS, "Controle de discos" },
++      { MENU_ENUM_LABEL_QUIT_RETROARCH, "Sair do jogo" }
++   };
++   file_list_t *list      = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
++   const char *platform  = getenv("FELIVIUM_UI_PLATAFORMA");
++   const bool grafite    = string_is_equal(getenv("FELIVIUM_PALETTE"), "grafite");
++   const uint32_t accent_text = grafite ? 0xE9F2B8FF : 0x8ED3FFFF;
++   float backdrop[16]    = COLOR_HEX_TO_FLOAT((grafite ? 0x23292E : 0x10151E), 0.54f);
++   float panel[16]       = COLOR_HEX_TO_FLOAT((grafite ? 0x2F3840 : 0x1B2532), 1.00f);
++   float selected[16]    = COLOR_HEX_TO_FLOAT((grafite ? 0x5B6B78 : 0x2D4259), 1.00f);
++   float accent[16]      = COLOR_HEX_TO_FLOAT((grafite ? 0xE9F2B8 : 0x8ED3FF), 1.00f);
++   unsigned panel_width = width * 43 / 100;
++   unsigned inset       = width * 3 / 100;
++   unsigned row_h       = height * 9 / 100;
++   unsigned row_start   = height * 28 / 100;
++   unsigned i;
++   if (!list || !list->size || !ozone->fonts.entries_label.font
++         || !ozone->fonts.title.font || !ozone->fonts.footer.font
++         || !string_is_equal(list->list[0].path, "Retomar"))
++      return false;
++
++   gfx_display_draw_quad(p_disp, userdata, width, height, 0, 0,
++         width, height, width, height, backdrop, NULL);
++   gfx_display_draw_quad(p_disp, userdata, width, height, 0, 0,
++         panel_width, height, width, height, panel, NULL);
++   gfx_display_draw_quad(p_disp, userdata, width, height, inset, height * 7 / 100,
++         width * 3 / 100, height / 200 + 2, width, height, accent, NULL);
++   gfx_display_draw_text(ozone->fonts.entries_label.font,
++         "FELIVIUM OS", inset, height * 13 / 100, width, height,
++         accent_text, TEXT_ALIGN_LEFT, 0.93f, false, 0, true);
++   if (platform && *platform)
++   {
++      char credit[64];
++      snprintf(credit, sizeof(credit), "RetroArch  ·  %s", platform);
++      gfx_display_draw_text(ozone->fonts.footer.font, credit,
++            panel_width - inset, height * 9 / 100, width, height,
++            0xB2C3D0FF, TEXT_ALIGN_RIGHT, 0.85f, false, 0, true);
++   }
++   gfx_display_draw_text(ozone->fonts.title.font,
++         "Jogo pausado", inset, height * 22 / 100, width, height,
++         0xF1F5F9FF, TEXT_ALIGN_LEFT, 1.05f, false, 0, true);
++
++   for (i = 0; i < list->size && i < ARRAY_SIZE(labels); i++)
++   {
++      const menu_file_list_cbs_t *cbs =
++         (const menu_file_list_cbs_t*)list->list[i].actiondata;
++      size_t k;
++      unsigned y = row_start + i * row_h;
++      bool active = i == menu_st->selection_ptr;
++      const char *text = list->list[i].path;
++      for (k = 0; cbs && k < ARRAY_SIZE(labels); k++)
++         if (cbs->enum_idx == labels[k].kind)
++         {
++            text = labels[k].text;
++            break;
++         }
++      if (active)
++      {
++         gfx_display_draw_quad(p_disp, userdata, width, height, inset / 2,
++               y, panel_width - inset, row_h * 88 / 100, width, height,
++               selected, NULL);
++         gfx_display_draw_quad(p_disp, userdata, width, height, inset / 2,
++               y, width / 270 + 2, row_h * 88 / 100, width, height,
++               accent, NULL);
++      }
++      gfx_display_draw_text(ozone->fonts.entries_label.font,
++            text, inset, y + row_h * 59 / 100, width, height,
++            0xF1F5F9FF, TEXT_ALIGN_LEFT, 0.93f, false, 0, true);
++      if (cbs && cbs->enum_idx == MENU_ENUM_LABEL_FPS_SHOW)
++         gfx_display_draw_text(ozone->fonts.footer.font,
++               settings->bools.video_fps_show ? "Ligado" : "Desligado",
++               panel_width - inset, y + row_h * 58 / 100, width, height,
++               accent_text, TEXT_ALIGN_RIGHT, 0.86f, false, 0, true);
++   }
++
++   gfx_display_draw_text(ozone->fonts.footer.font, "A  Selecionar   ·   B  Voltar",
++         inset, height * 94 / 100, width, height,
++         0x91A5B1FF, TEXT_ALIGN_LEFT, 0.9f, false, 0, true);
++   font_flush(width, height, &ozone->fonts.footer);
++   font_flush(width, height, &ozone->fonts.title);
++   font_flush(width, height, &ozone->fonts.entries_label);
++   return true;
++}
++
+ static void ozone_frame(void *data, video_frame_info_t *video_info)
+ {
+    math_matrix_4x4 mymat;
+@@ -12068,6 +12202,14 @@ static void ozone_frame(void *data, video_frame_info_t *video_info)
+    font_bind(&ozone->fonts.entries_sublabel);
+    font_bind(&ozone->fonts.sidebar);
+ 
++   if (libretro_running && !draw_osk
++         && !(ozone->flags & OZONE_FLAG_SHOULD_DRAW_MSGBOX)
++         && (ozone->flags2 & OZONE_FLAG2_IS_QUICK_MENU)
++         && string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1")
++         && ozone_draw_felivium_pause(ozone, menu_st, settings, p_disp,
++               userdata, video_width, video_height))
++      return;
++
+    /* Single-click playlist button hold delay */
+    if (ozone->animations.list_alpha == 0.0f && ozone->draw_entry_delay)
+    {
+diff --git a/menu/menu_displaylist.c b/menu/menu_displaylist.c
+index f976a49..c057b3f 100644
+--- a/menu/menu_displaylist.c
++++ b/menu/menu_displaylist.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stddef.h>
++#include <stdlib.h>
+ 
+ #include <compat/strl.h>
+ #include <compat/strcasestr.h>
+@@ -3644,6 +3645,92 @@ static int menu_displaylist_parse_horizontal_list(
+    return 0;
+ }
+ 
++static int felivium_pause_label(file_list_t *list, unsigned type, unsigned i,
++      const char *label, const char *path, char *s, size_t len)
++{
++   menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list->list[i].actiondata;
++   (void)type;
++   (void)label;
++   (void)path;
++   strlcpy(s, cbs && cbs->enum_idx == MENU_ENUM_LABEL_FPS_SHOW
++         ? "Mostrar FPS" : "Sair do jogo", len);
++   return 0;
++}
++
++static void felivium_pause_relabel(file_list_t *list)
++{
++   if (list && list->size)
++   {
++      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list->list[list->size - 1].actiondata;
++      if (cbs)
++         cbs->action_label = felivium_pause_label;
++   }
++}
++
++/* Felivium uses the native menu state machine and callbacks, so there is
++ * only one renderer/controller owner while content is running. Stock menus
++ * are untouched when the launcher has not explicitly opted this process in. */
++static unsigned menu_displaylist_parse_felivium_pause(
++      file_list_t *list, settings_t *settings, bool savestates_enabled)
++{
++   unsigned count = 0;
++   if (menu_entries_append(list, "Retomar",
++            msg_hash_to_str(MENU_ENUM_LABEL_RESUME_CONTENT),
++            MENU_ENUM_LABEL_RESUME_CONTENT, MENU_SETTING_ACTION_RUN,
++            0, 0, NULL))
++      count++;
++   if (savestates_enabled)
++   {
++      if (menu_entries_append(list, "Salvar estado",
++               msg_hash_to_str(MENU_ENUM_LABEL_SAVE_STATE),
++               MENU_ENUM_LABEL_SAVE_STATE, MENU_SETTING_ACTION_SAVESTATE,
++               0, 0, NULL))
++         count++;
++#ifdef HAVE_CHEEVOS
++      if (!rcheevos_hardcore_active())
++#endif
++         if (menu_entries_append(list, "Carregar estado",
++                  msg_hash_to_str(MENU_ENUM_LABEL_LOAD_STATE),
++                  MENU_ENUM_LABEL_LOAD_STATE, MENU_SETTING_ACTION_LOADSTATE,
++                  0, 0, NULL))
++            count++;
++   }
++   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, MENU_ENUM_LABEL_FPS_SHOW,
++            PARSE_ONLY_BOOL, false) == 0)
++   {
++      felivium_pause_relabel(list);
++      count++;
++   }
++#ifdef HAVE_SCREENSHOTS
++   if (!string_is_empty(getenv("FELIVIUM_CAPTURAS_DIR")))
++      if (menu_entries_append(list, "Capturar tela",
++               msg_hash_to_str(MENU_ENUM_LABEL_TAKE_SCREENSHOT),
++               MENU_ENUM_LABEL_TAKE_SCREENSHOT, MENU_SETTING_ACTION_SCREENSHOT,
++               0, 0, NULL))
++         count++;
++#endif
++   /* Disc switching is needed for existing multidisc PS1 content. Keep
++    * the original disk callbacks and submenu instead of replacing them. */
++   if (string_is_equal(getenv("FELIVIUM_UI_PLATAFORMA"), "PS1")
++         && disk_control_enabled(&runloop_state_get_ptr()->system.disk_control))
++      if (menu_entries_append(list, "Controle de discos",
++               msg_hash_to_str(MENU_ENUM_LABEL_DISK_OPTIONS),
++               MENU_ENUM_LABEL_DISK_OPTIONS,
++               MENU_SETTING_ACTION_CORE_DISK_OPTIONS, 0, 0, NULL))
++         count++;
++   /* Quit the process normally so RetroArch flushes SRAM and the parent
++    * launcher can bring its own window back. Do not merely unload content. */
++   if (menu_entries_append(list, "Sair do jogo",
++            msg_hash_to_str(MENU_ENUM_LABEL_QUIT_RETROARCH),
++            MENU_ENUM_LABEL_QUIT_RETROARCH, MENU_SETTING_ACTION,
++            0, 0, NULL))
++   {
++      felivium_pause_relabel(list);
++      count++;
++   }
++   return count;
++}
++
+ static int menu_displaylist_parse_load_content_settings(
+       file_list_t *list, settings_t *settings,
+       bool horizontal)
+@@ -3660,6 +3747,9 @@ static int menu_displaylist_parse_load_content_settings(
+       bool savestates_enabled             = core_info_current_supports_savestate();
+       rarch_system_info_t *sys_info       = &runloop_state_get_ptr()->system;
+ 
++      if (string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1"))
++         return menu_displaylist_parse_felivium_pause(list, settings, savestates_enabled);
++
+       if (quickmenu_show_resume_content)
+          if (menu_entries_append(list,
+                msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RESUME_CONTENT),
+diff --git a/retroarch.c b/retroarch.c
+index b167283..9441d67 100644
+--- a/retroarch.c
++++ b/retroarch.c
+@@ -3597,8 +3597,19 @@ bool command_event(enum event_command cmd, void *data)
+       case CMD_EVENT_TAKE_SCREENSHOT:
+ #ifdef HAVE_SCREENSHOTS
+          {
++            const char *felivium_dir = getenv("FELIVIUM_CAPTURAS_DIR");
+             const char *dir_screenshot      = settings->paths.directory_screenshot;
+             video_driver_state_t *video_st  = video_state_get_ptr();
++            if (!string_is_empty(felivium_dir)
++                  && string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1"))
++            {
++               bool ok = felivium_take_clean_screenshot(felivium_dir);
++               const char *notice = ok ? "Captura salva na Galeria" : "Não foi possível capturar a tela";
++               runloop_msg_queue_push(notice, strlen(notice), 1, 160, true, NULL,
++                     MESSAGE_QUEUE_ICON_DEFAULT,
++                     ok ? MESSAGE_QUEUE_CATEGORY_INFO : MESSAGE_QUEUE_CATEGORY_ERROR);
++               return ok;
++            }
+             if (!take_screenshot(dir_screenshot,
+                      runloop_st->runtime_content_path_basename,
+                      false,
+diff --git a/runloop.c b/runloop.c
+index 679517b..b11e3c7 100644
+--- a/runloop.c
++++ b/runloop.c
+@@ -7164,6 +7164,10 @@ end:
+  * button input in order to wake up the loop,
+  * -1 if we forcibly quit out of the RetroArch iteration loop.
+  **/
++#if defined(__linux__)
++static void felivium_poke_frame(runloop_state_t *rl);
++#endif
++
+ int runloop_iterate(void)
+ {
+    input_driver_state_t         *input_st = input_state_get_ptr();
+@@ -7340,6 +7344,17 @@ int runloop_iterate(void)
+ #endif
+ 
+ #ifdef HAVE_MENU
++         if (string_is_equal(getenv("FELIVIUM_QUICK_MENU"), "1"))
++         {
++            /* Bound rendering of the pause menu even when the active display
++             * driver is not waiting for a refresh. No changes to core cadence. */
++            static retro_time_t felivium_menu_frame = 0;
++            const retro_time_t now = cpu_features_get_time_usec();
++            const retro_time_t remaining = felivium_menu_frame + 16667 - now;
++            if (remaining > 0 && remaining <= 16667)
++               retro_sleep((unsigned)((remaining + 999) / 1000));
++            felivium_menu_frame = cpu_features_get_time_usec();
++         }
+          /* Rely on vsync throttling unless VRR is enabled and menu throttle is disabled. */
+          if (vrr_runloop_enable && !settings->bools.menu_throttle_framerate)
+             return 0;
+@@ -7405,6 +7420,11 @@ int runloop_iterate(void)
+          core_run();
+    }
+ 
++#if defined(__linux__)
++   if (runloop_st->current_core.flags & RETRO_CORE_FLAG_GAME_LOADED)
++      felivium_poke_frame(runloop_st);
++#endif
++
+    /* Increment runtime tick counter after each call to
+     * core_run() or run_ahead() */
+    runloop_st->core_runtime_usec += runloop_core_runtime_tick(
+@@ -7886,6 +7906,148 @@ bool core_get_memory(retro_ctx_memory_info_t *info)
+    return true;
+ }
+ 
++
++#if defined(__linux__)
++#include <errno.h>
++#include <unistd.h>
++#include <utils/md5.h>
++#include "felivium_pokemon.h"
++
++static struct {
++   unsigned species, saved, timer, candidate;
++   char progress[PATH_MAX_LENGTH];
++} felivium_poke;
++
++static const uint8_t *felivium_poke_region(runloop_state_t *rl, size_t base, size_t len)
++{
++   unsigned i;
++   for (i=0; i<rl->system.mmaps.num_descriptors; i++)
++   {
++      const struct retro_memory_descriptor *d = &rl->system.mmaps.descriptors[i].core;
++      if (d->ptr && d->start == base && d->offset == 0 && d->len == len)
++         return (const uint8_t *)d->ptr;
++   }
++   return NULL;
++}
++
++static bool felivium_poke_read(unsigned *bits)
++{
++   unsigned char small[3];
++   FILE *f = fopen(felivium_poke.progress, "rb");
++   if (!f)
++   {
++      *bits=0;
++      return errno == ENOENT;
++   }
++   if (fread(small, 1, sizeof(small), f) != 2 || ferror(f) ||
++       small[0] != '1' || small[1] > 63)
++   {
++      fclose(f);
++      return false;
++   }
++   fclose(f);
++   *bits=small[1];
++   return true;
++}
++
++static bool felivium_poke_write(unsigned bits)
++{
++   unsigned char small[2] = {'1', (unsigned char)bits};
++   char tmp[PATH_MAX_LENGTH];
++   int fd, n = snprintf(tmp, sizeof(tmp), "%s.tmp-XXXXXX", felivium_poke.progress);
++   bool ok;
++   if (n < 0 || (size_t)n >= sizeof(tmp) || (fd = mkstemp(tmp)) < 0)
++      return false;
++   ok = write(fd, small, sizeof(small)) == sizeof(small) && fsync(fd) == 0;
++   if (close(fd) != 0)
++      ok = false;
++   if (!ok || rename(tmp, felivium_poke.progress) != 0)
++   {
++      unlink(tmp);
++      return false;
++   }
++   return true;
++}
++
++static void felivium_poke_start(runloop_state_t *rl)
++{
++   static const unsigned char fingerprints[2][16] = {
++      {0xdf,0xc0,0x2a,0xd7,0x42,0xba,0xa5,0xd5,0x57,0xdc,0xb0,0x21,0x3b,0x0b,0x50,0xdc},
++      {0x79,0x0d,0x40,0xd0,0x42,0x40,0x1d,0x1d,0xea,0x84,0x3f,0xa7,0xf5,0x2e,0x24,0x48}
++   };
++   const char *dir = getenv("FELIVIUM_TROFEUS_DIR");
++   const uint8_t *rom;
++   unsigned char digest[16];
++   struct retro_system_info info = {0};
++   MD5_CTX ctx;
++   unsigned game;
++   int n;
++   if (!dir || dir[0] != '/')
++      return;
++   rl->current_core.retro_get_system_info(&info);
++   if (!info.library_name || strcmp(info.library_name,"mGBA") ||
++       !(rom=felivium_poke_region(rl,0x08000000,0x1000000)))
++      return;
++   if (!memcmp(rom+0xac,"BPRE",4))
++      game=0;
++   else if (!memcmp(rom+0xac,"BPGE",4))
++      game=1;
++   else
++      return;
++   if (rom[0xbc] != 1)
++      return;
++   MD5_Init(&ctx);
++   MD5_Update(&ctx,rom,0x1000000);
++   MD5_Final(digest,&ctx);
++   if (memcmp(digest,fingerprints[game],sizeof(digest)))
++      return;
++   n=snprintf(felivium_poke.progress,sizeof(felivium_poke.progress),
++         "%s/%s.trofeus",dir,game ? "leafgreen" : "firered");
++   if (n < 0 || (size_t)n >= sizeof(felivium_poke.progress) ||
++       !felivium_poke_read(&felivium_poke.saved))
++      return;
++   /* Write an empty marker only after confirming the exact supported ROM. */
++   if (access(felivium_poke.progress,F_OK) != 0 &&
++       !felivium_poke_write(felivium_poke.saved))
++      return;
++   felivium_poke.species=game ? 37 : 58;
++   RARCH_LOG("[Felivium] Trofeus offline ativos: %s\n",game ? "LeafGreen" : "FireRed");
++}
++
++static void felivium_poke_frame(runloop_state_t *rl)
++{
++   static const char *const names[]={"Primeiro parceiro","Começo de Pedra",
++      "Caderno de Campo","Marca da Versão","Rumo à Liga","Campeão de Kanto"};
++   unsigned seen, new_bits, current, i;
++   char notice[192];
++   if (!felivium_poke.species || felivium_poke.saved == 63 || ++felivium_poke.timer < 20)
++      return;
++   felivium_poke.timer=0;
++   seen=felivium_poke_bits(felivium_poke_region(rl,0x03000000,0x8000),0x8000,
++                        felivium_poke_region(rl,0x02000000,0x40000),0x40000,
++                        felivium_poke.species);
++   /* Require two samples to avoid signalling transient memory. */
++   new_bits=seen & felivium_poke.candidate & ~felivium_poke.saved;
++   felivium_poke.candidate=seen;
++   if (!new_bits || !felivium_poke_read(&current))
++      return;
++   new_bits &= ~current;
++   if (!new_bits || felivium_poke_write(current | new_bits))
++   {
++      felivium_poke.saved=current | new_bits;
++      for (i=0;i<6;i++)
++         if (new_bits & (1u << i))
++         {
++            snprintf(notice,sizeof(notice),"Troféu desbloqueado: %s",names[i]);
++            RARCH_LOG("[Felivium] %s\n",notice);
++            /* Append; do not clear pending capture or status notifications. */
++            runloop_msg_queue_push(notice,strlen(notice),1,150,false,NULL,
++                  MESSAGE_QUEUE_ICON_DEFAULT,MESSAGE_QUEUE_CATEGORY_INFO);
++         }
++   }
++}
++#endif
++
+ bool core_load_game(retro_ctx_load_content_info_t *load_info)
+ {
+    bool             game_loaded   = false;
+@@ -7893,6 +8055,9 @@ bool core_load_game(retro_ctx_load_content_info_t *load_info)
+    runloop_state_t *runloop_st    = &runloop_state;
+ 
+    video_st->frame_cache_data     = NULL;
++#if defined(__linux__)
++   memset(&felivium_poke,0,sizeof(felivium_poke));
++#endif
+ 
+ #ifdef HAVE_RUNAHEAD
+    runahead_set_load_content_info(runloop_st, load_info);
+@@ -7919,6 +8084,9 @@ bool core_load_game(retro_ctx_load_content_info_t *load_info)
+        * should be reset once core is deinitialised */
+       input_state_get_ptr()->flags   |=  INP_FLAG_REMAPPING_CACHE_ACTIVE;
+       runloop_st->current_core.flags |=  RETRO_CORE_FLAG_GAME_LOADED;
++#if defined(__linux__)
++      felivium_poke_start(runloop_st);
++#endif
+ 
+ #ifdef HAVE_GAME_AI
+       /* load models */
+diff --git a/tasks/task_screenshot.c b/tasks/task_screenshot.c
+index 4c6457f..95ee4fd 100644
+--- a/tasks/task_screenshot.c
++++ b/tasks/task_screenshot.c
+@@ -64,7 +64,8 @@ enum screenshot_task_flags
+    SS_TASK_FLAG_IS_IDLE             = (1 << 2),
+    SS_TASK_FLAG_IS_PAUSED           = (1 << 3),
+    SS_TASK_FLAG_HISTORY_LIST_ENABLE = (1 << 4),
+-   SS_TASK_FLAG_WIDGETS_READY       = (1 << 5)
++   SS_TASK_FLAG_WIDGETS_READY       = (1 << 5),
++   SS_TASK_FLAG_FELIVIUM            = (1 << 6)
+ };
+ 
+ typedef struct screenshot_task_state screenshot_task_state_t;
+@@ -87,6 +88,58 @@ struct screenshot_task_state
+    char shotname[NAME_MAX_LENGTH];
+ };
+ 
++#ifdef HAVE_RPNG
++/* Approved option A. Write only to the converted PNG buffer, never to the
++ * game framebuffer. This path runs once per explicit Felivium capture. */
++static void felivium_stamp_png(uint8_t *pixels, unsigned width, unsigned height)
++{
++   static const uint8_t rows[][7] = {
++      {15,8,8,14,8,8,8}, {15,8,8,14,8,8,15}, {8,8,8,8,8,8,15},
++      {1,1,1,1,1,1,1}, {17,17,17,17,17,10,4}, {1,1,1,1,1,1,1},
++      {9,9,9,9,9,9,6}, {17,27,21,21,17,17,17}, {0,0,0,0,0,0,0},
++      {6,9,9,9,9,9,6}, {7,8,8,6,1,1,14},
++   }; /* FELIVIUM OS */
++   static const uint8_t cols[] = {4,4,4,1,5,1,4,5,3,4,4};
++   unsigned i,x,y,dx,dy,ox,oy,gx,scale,w,h,margin;
++   if (!pixels || width < 112 || height < 52)
++      return;
++   scale = width >= 850 && height >= 420 ? 3 : width >= 430 && height >= 220 ? 2 : 1;
++   w = 60 * scale; h = 13 * scale; margin = 4 * scale;
++   ox = width - margin - w;
++   oy = height - margin - h;
++   for (dy = 0; dy < h; dy++)
++      for (dx = 0; dx < w; dx++)
++      {
++         uint8_t *pixel = pixels + ((size_t)(oy + dy) * width + ox + dx)*3;
++         if (dx < scale)
++         {
++            pixel[0] = 255; pixel[1] = 211; pixel[2] = 142;
++         }
++         else
++         {
++            pixel[0] = (uint8_t)((pixel[0] * 3u + 37u * 13u)/16u);
++            pixel[1] = (uint8_t)((pixel[1] * 3u + 24u * 13u)/16u);
++            pixel[2] = (uint8_t)((pixel[2] * 3u + 12u * 13u)/16u);
++         }
++      }
++   gx = ox + 5 * scale;
++   for (i = 0; i < sizeof(cols); i++)
++   {
++      for (y = 0; y < 7; y++)
++         for (x = 0; x < cols[i]; x++)
++            if (rows[i][y] & (1u << (cols[i]-x-1)))
++               for (dy = 0; dy < scale; dy++)
++                  for (dx = 0; dx < scale; dx++)
++                  {
++                     uint8_t *pixel = pixels
++                         + ((size_t)(oy+(3+y)*scale+dy)*width+gx+x*scale+dx)*3;
++                     pixel[0] = 249; pixel[1] = 233; pixel[2] = 198;
++                  }
++      gx += (cols[i]+1)*scale;
++   }
++}
++#endif
++
+ static bool screenshot_dump_direct(screenshot_task_state_t *state)
+ {
+    struct scaler_ctx *scaler     = (struct scaler_ctx*)&state->scaler;
+@@ -115,6 +168,9 @@ static bool screenshot_dump_direct(screenshot_task_state_t *state)
+ 
+    scaler_ctx_gen_reset(&state->scaler);
+ 
++   if (state->flags & SS_TASK_FLAG_FELIVIUM)
++      felivium_stamp_png(state->out_buffer, state->width, state->height);
++
+    ret = rpng_save_image_bgr24(
+          state->filename,
+          state->out_buffer,
+@@ -277,6 +333,7 @@ static bool screenshot_dump(
+       uint32_t runloop_flags,
+       bool fullpath,
+       bool use_thread,
++      bool felivium_mark,
+       unsigned pixel_format_type)
+ {
+    uint8_t *buf                   = NULL;
+@@ -297,6 +354,8 @@ static bool screenshot_dump(
+       state->flags              |= SS_TASK_FLAG_IS_IDLE;
+    if (runloop_flags & RUNLOOP_FLAG_PAUSED)
+       state->flags              |= SS_TASK_FLAG_IS_PAUSED;
++   if (felivium_mark)
++      state->flags              |= SS_TASK_FLAG_FELIVIUM;
+    if (bgr24)
+       state->flags              |= SS_TASK_FLAG_BGR24;
+    state->height                 = height;
+@@ -453,7 +512,12 @@ static bool screenshot_dump(
+       return false;
+    }
+ 
+-   return screenshot_dump_direct(state);
++   {
++      bool result = screenshot_dump_direct(state);
++      free(state->userbuf);
++      free(state);
++      return result;
++   }
+ }
+ 
+ static bool take_screenshot_viewport(
+@@ -498,7 +562,7 @@ static bool take_screenshot_viewport(
+                name_base,
+                buffer, vp.width, vp.height,
+                vp.width * 3, true, buffer,
+-               savestate, runloop_flags, fullpath, use_thread,
++               savestate, runloop_flags, fullpath, use_thread, false,
+                pixel_format_type))
+          return true;
+    }
+@@ -512,7 +576,7 @@ static bool take_screenshot_raw(
+       const char *screenshot_dir,
+       const char *name_base, void *userbuf,
+       bool savestate, uint32_t runloop_flags,
+-      bool fullpath, bool use_thread,
++      bool fullpath, bool use_thread, bool felivium_mark,
+       unsigned pixel_format_type)
+ {
+    const void *data = video_st->frame_cache_data;
+@@ -534,9 +598,48 @@ static bool take_screenshot_raw(
+             runloop_flags,
+             fullpath,
+             use_thread,
++            felivium_mark,
+             pixel_format_type);
+ }
+ 
++/* Felivium: capture the software core buffer, not the composed output.
++ * Synchronous on purpose: the paused core owns the cached pixels. */
++bool felivium_take_clean_screenshot(const char *directory)
++{
++   video_driver_state_t *video_st = video_state_get_ptr();
++   char shot[128], filename[DIR_MAX_LENGTH], temporary[DIR_MAX_LENGTH];
++   unsigned i;
++   if (string_is_empty(directory) || directory[0] != '/'
++         || !path_is_directory(directory)
++         || !video_st->frame_cache_data
++         || video_st->frame_cache_data == RETRO_HW_FRAME_BUFFER_VALID
++         || video_driver_is_hw_context()
++         || !video_st->frame_cache_width || !video_st->frame_cache_height
++         || !video_st->frame_cache_pitch)
++      return false;
++   for (i = 0; i < 50; i++)
++   {
++      char prefix[32];
++      snprintf(prefix, sizeof(prefix), "Felivium-%02u", i);
++      fill_str_dated_filename(shot, prefix, IMG_EXT, sizeof(shot));
++      if (fill_pathname_join_special(filename, directory, shot, sizeof(filename))
++            >= sizeof(filename) || strlcpy(temporary, filename, sizeof(temporary))
++            >= sizeof(temporary) || strlcat(temporary, ".part", sizeof(temporary))
++            >= sizeof(temporary))
++         return false;
++      if (!path_is_valid(filename) && !path_is_valid(temporary))
++         break;
++   }
++   if (i == 50)
++      return false;
++   if (take_screenshot_raw(video_st, directory, temporary, NULL, false,
++         runloop_get_flags(), true, false, true, video_st->pix_fmt)
++         && rename(temporary, filename) == 0)
++      return true;
++   remove(temporary);
++   return false;
++}
++
+ static bool take_screenshot_choice(
+       video_driver_state_t *video_st,
+       const char *screenshot_dir,
+@@ -566,7 +669,7 @@ static bool take_screenshot_choice(
+ 
+    if (!has_valid_framebuffer)
+       return take_screenshot_raw(video_st, screenshot_dir,
+-            name_base, NULL, savestate, runloop_flags, fullpath, use_thread,
++            name_base, NULL, savestate, runloop_flags, fullpath, use_thread, false,
+             pixel_format_type);
+ 
+    if (supports_read_frame_raw)
+@@ -587,7 +690,7 @@ static bool take_screenshot_choice(
+       {
+          video_st->frame_cache_data = frame_data;
+          return take_screenshot_raw(video_st, screenshot_dir,
+-               name_base, frame_data, savestate, runloop_flags, fullpath, use_thread,
++               name_base, frame_data, savestate, runloop_flags, fullpath, use_thread, false,
+                pixel_format_type);
+       }
+    }
+diff --git a/tasks/tasks_internal.h b/tasks/tasks_internal.h
+index 0552811..033d2ee 100644
+--- a/tasks/tasks_internal.h
++++ b/tasks/tasks_internal.h
+@@ -226,6 +226,8 @@ void *task_push_decompress(
+ 
+ void task_file_load_handler(retro_task_t *task);
+ 
++bool felivium_take_clean_screenshot(const char *directory);
++
+ bool take_screenshot(
+       const char *screenshot_dir,
+       const char *path, bool silence,
+diff --git a/felivium_pokemon.h b/felivium_pokemon.h
+new file mode 100644
+index 0000000..439eda7
+--- /dev/null
++++ b/felivium_pokemon.h
+@@ -0,0 +1,55 @@
++/* Felivium's local FR/LG rules. Data layout referenced from pret/pokefirered:
++ * include/global.h (SaveBlock1/2), include/constants/flags.h.
++ * The two exact ROM fingerprints and IWRAM pointers were checked with mGBA.
++ * This is a built-in data pilot, not a downloaded code/package loader. */
++#ifndef FELIVIUM_POKEMON_H
++#define FELIVIUM_POKEMON_H
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++static uint32_t felivium_poke_le32(const uint8_t *x)
++{
++   return x[0] | ((uint32_t)x[1] << 8) | ((uint32_t)x[2] << 16) | ((uint32_t)x[3] << 24);
++}
++
++static unsigned felivium_poke_bits(const uint8_t *iwram, size_t isize,
++      const uint8_t *ewram, size_t esize, unsigned species)
++{
++   uint32_t sb1, sb2;
++   const uint8_t *flags, *owned;
++   unsigned n, collected = 0, bits = 0;
++   if (!iwram || !ewram || isize < 0x5010 || esize != 0x40000 ||
++       (species != 37 && species != 58))
++      return 0;
++   sb1 = felivium_poke_le32(iwram + 0x5008) - 0x02000000u;
++   sb2 = felivium_poke_le32(iwram + 0x500c) - 0x02000000u;
++   if ((sb1 | sb2) & 3 || sb1 < 0x25544 || sb1 > 0x255c0 ||
++       sb2 != sb1 - 0xfa4)
++      return 0;
++   flags = ewram + sb1 + 0xee0 + 0x104; /* flags 0x820–0x82f */
++   owned = ewram + sb2 + 0x28;
++   if (!(flags[1] & 1)) /* starter flag; reject init, menus, stale RAM */
++      return 0;
++   bits |= 1u;
++   if (flags[0] & 1)
++      bits |= 2u;
++   if (flags[1] & 2) /* Pokédex obtained */
++   {
++      for (n = 0; n < 151; n++)
++         collected += (owned[n / 8] >> (n % 8)) & 1u;
++      if (collected >= 30)
++         bits |= 4u;
++      n = species - 1;
++      if ((owned[n / 8] >> (n % 8)) & 1)
++         bits |= 8u;
++   }
++   if (flags[0] == 0xff)
++   {
++      bits |= 16u;
++      if (flags[1] & 0x10)
++         bits |= 32u;
++   }
++   return bits;
++}
++#endif

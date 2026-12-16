@@ -1,0 +1,262 @@
+{
+  "home": [
+    "mario-kart",
+    "sonic",
+    "stardew",
+    "castlevania"
+  ],
+  "games": [
+    {
+      "id": "stardew",
+      "title": "Stardew Valley",
+      "short": "Stardew",
+      "lines": [
+        "STARDEW",
+        "VALLEY"
+      ],
+      "category": "ports",
+      "platform": "Ports",
+      "genre": "RPG · Simulação",
+      "cover": [
+        47,
+        91,
+        73
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "tekken3",
+      "title": "Tekken 3",
+      "short": "Tekken 3",
+      "lines": [
+        "TEKKEN",
+        "3"
+      ],
+      "category": "ps1",
+      "platform": "PS1",
+      "genre": "Luta",
+      "cover": [
+        105,
+        61,
+        65
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "vice-city",
+      "title": "GTA: Vice City",
+      "short": "Vice City",
+      "lines": [
+        "VICE",
+        "CITY"
+      ],
+      "category": "ports",
+      "platform": "Ports",
+      "genre": "Ação · Mundo aberto",
+      "cover": [
+        95,
+        59,
+        101
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "castlevania",
+      "title": "Castlevania",
+      "short": "Castlevania",
+      "lines": [
+        "CASTLE",
+        "VANIA"
+      ],
+      "category": "ps1",
+      "platform": "PS1",
+      "genre": "Ação e plataforma",
+      "cover": [
+        55,
+        67,
+        113
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "firered",
+      "title": "Pokémon FireRed",
+      "short": "Pokémon",
+      "lines": [
+        "POKÉMON",
+        "FIRERED"
+      ],
+      "category": "gba",
+      "platform": "GBA",
+      "genre": "RPG",
+      "cover": [
+        47,
+        98,
+        78
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "minish",
+      "title": "Zelda: The Minish Cap",
+      "short": "Zelda",
+      "lines": [
+        "ZELDA",
+        "MINISH CAP"
+      ],
+      "category": "gba",
+      "platform": "GBA",
+      "genre": "Ação e aventura",
+      "cover": [
+        130,
+        111,
+        60
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "ff7",
+      "title": "Final Fantasy VII",
+      "short": "FF VII",
+      "lines": [
+        "FINAL",
+        "FANTASY VII"
+      ],
+      "category": "ps1",
+      "platform": "PS1",
+      "genre": "RPG",
+      "cover": [
+        58,
+        87,
+        114
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "metroid",
+      "title": "Super Metroid",
+      "short": "Metroid",
+      "lines": [
+        "SUPER",
+        "METROID"
+      ],
+      "category": "snes",
+      "platform": "SNES",
+      "genre": "Ação e exploração",
+      "cover": [
+        128,
+        74,
+        52
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "crash3",
+      "title": "Crash Bandicoot 3",
+      "short": "Crash 3",
+      "lines": [
+        "CRASH",
+        "3"
+      ],
+      "category": "ps1",
+      "platform": "PS1",
+      "genre": "Plataforma",
+      "cover": [
+        117,
+        84,
+        47
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "chrono",
+      "title": "Chrono Trigger",
+      "short": "Chrono",
+      "lines": [
+        "CHRONO",
+        "TRIGGER"
+      ],
+      "category": "snes",
+      "platform": "SNES",
+      "genre": "RPG",
+      "cover": [
+        55,
+        105,
+        111
+      ],
+      "in_library": true,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "mario-kart",
+      "title": "Mario Kart",
+      "short": "Mario Kart",
+      "lines": [
+        "MARIO",
+        "KART"
+      ],
+      "category": "other",
+      "platform": "Demonstração",
+      "genre": "Corrida",
+      "cover": [
+        47,
+        91,
+        73
+      ],
+      "in_library": false,
+      "launch": {
+        "kind": "demo"
+      }
+    },
+    {
+      "id": "sonic",
+      "title": "Sonic",
+      "short": "Sonic",
+      "lines": [
+        "SONIC",
+        ""
+      ],
+      "category": "other",
+      "platform": "Demonstração",
+      "genre": "Plataforma",
+      "cover": [
+        55,
+        67,
+        113
+      ],
+      "in_library": false,
+      "launch": {
+        "kind": "demo"
+      }
+    }
+  ]
+}

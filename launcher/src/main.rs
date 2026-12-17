@@ -2,6 +2,8 @@ mod media_music;
 mod catalog;
 mod demo;
 mod pause;
+mod port;
+mod boot_recovery;
 mod navigation_sound;
 mod theme;
 mod screens;
@@ -11,6 +13,7 @@ mod shell_audio;
 mod shell_brightness;
 mod shell_battery;
 mod shell_wifi;
+mod update_status;
 
 use catalog::{Catalog,Game};
 
@@ -397,18 +400,28 @@ fn apply_music_request(sdl:&sdl2::Sdl,ui:&mut screens::Ui,music:&mut media_music
 }
 
 fn main() -> Result<(), String> {
-    while run_launcher()? {}
+    let mut session_failed = false;
+    while run_launcher(&mut session_failed)? {}
+    if boot_recovery::should_exit_into_recovery(){std::process::exit(64);}
     Ok(())
 }
 
-fn run_launcher() -> Result<bool, String> {
+fn run_launcher(session_failed: &mut bool) -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
     let mut mode = args.next();
+    if mode.as_deref()==Some("--verify-recovery-entry"){
+        println!("FELIVIUM-RECOVERY-PROTO-1");
+        return Ok(false);
+    }
     let selected_catalog=if mode.as_deref()==Some("--catalog") {
         let catalog=PathBuf::from(args.next().ok_or("Informe o caminho do catálogo JSON")?);
         mode=args.next();
         Some(catalog)
     } else {None};
+    if mode.as_deref()==Some("--verify-update-entry") {
+        println!("FELIVIUM-UPDATER-1");
+        return Ok(false);
+    }
     if mode.as_deref()==Some("--inspect-shell") {
         let mut sample = shell_core::Telemetry::default();
         sample.start(Instant::now());
@@ -489,9 +502,11 @@ fn run_launcher() -> Result<bool, String> {
         ui.enable_shell_services();
     }
     ui.preview(mode.as_deref().unwrap_or(""));
+    ui.show_portable_session_failure(std::mem::take(session_failed));
     let mut events = sdl.event_pump()?;
     let frame_time = Instant::now() + if preview.is_some() { TRANSITION } else { Duration::ZERO };
     screens::render(&mut canvas, &mut lettering, &ui, frame_time)?;
+    if !smoke && preview.is_none(){boot_recovery::first_frame();}
     if let Some(path) = preview {
         let mut rgba = canvas.read_pixels(None, PixelFormatEnum::RGBA32)?;
         let frame = Surface::from_data(&mut rgba, SIZE.0, SIZE.1, SIZE.0*4, PixelFormatEnum::RGBA32)?;
@@ -500,6 +515,7 @@ fn run_launcher() -> Result<bool, String> {
     if smoke {
         let mut home = Home::new();
         catalog::test();
+        catalog::ports_smoke(&mut canvas)?;
         shell_core::test();
         screens::flow_test();
         let (mut session_test, id)=screens::launch_test();
@@ -514,7 +530,7 @@ fn run_launcher() -> Result<bool, String> {
         screens::stick_test();
         screens::system_test();
         screens::power_test();
-        for preview in ["--preview-library", "--preview-details", "--preview-apps", "--preview-galeria", "--preview-musica", "--preview-conquistas", "--preview-conquistas-zelda", "--preview-menu", "--preview-power", "--preview-power-confirm", "--preview-quick", "--preview-wifi", "--preview-settings", "--preview-store"] {
+        for preview in ["--preview-library", "--preview-details", "--preview-apps", "--preview-galeria", "--preview-musica", "--preview-conquistas", "--preview-conquistas-zelda", "--preview-menu", "--preview-power", "--preview-power-confirm", "--preview-recovery", "--preview-quick", "--preview-wifi", "--preview-settings", "--preview-store", "--preview-atualizacoes", "--preview-manutencao"] {
             let mut sample = screens::Ui::new();
             sample.preview(preview);
             screens::render(&mut canvas, &mut lettering, &sample, Instant::now() + TRANSITION)?;
@@ -584,6 +600,33 @@ fn run_launcher() -> Result<bool, String> {
             }
             if ui.take_restart() { return Ok(true); }
         }
+        if let Some(rollback)=ui.take_update() {
+            let helper="/opt/felivium/atualizar.sh";
+            let outcome=std::process::Command::new("/usr/bin/sudo")
+                .args(["-n","--",helper,if rollback{"restaurar"}else{"instalar"}]).output();
+            let message=match outcome {
+                Ok(result) if result.status.success()=>{
+                    use std::os::unix::process::CommandExt;
+                    music.stop();
+                    drop(lettering); drop(creator); drop(canvas); drop(events);
+                    drop(controllers); drop(gamepads); drop(nav_sound); drop(video); drop(sdl);
+                    let err=std::process::Command::new("/opt/felivium/felivium-launcher")
+                        .args(std::env::args_os().skip(1)).env_remove("FELIVIUM_READY_FD").exec();
+                    eprintln!("Felivium: não abriu o launcher atualizado: {err}");
+                    return Ok(true);
+                },
+                Ok(result)=>match result.status.code() {
+                    Some(20)=>"Nenhum pacote local completo foi encontrado.",
+                    Some(21) if !rollback && update_status::package_already_installed()=>
+                        "Atualização já instalada. Nada foi alterado.",
+                    Some(21)=>"Pacote recusado. Nada foi alterado.",
+                    Some(22)=>"Não há uma versão anterior disponível.",
+                    _=>"Atualização não executada. A versão atual foi mantida.",
+                },
+                Err(_)=>"Atualizador indisponível neste console.",
+            };
+            ui.show_update_status(message.into()); redraw=true;
+        }
         if let Some(id)=ui.take_launch() {
             music.stop();
             if portable_runtime() {
@@ -599,7 +642,10 @@ fn run_launcher() -> Result<bool, String> {
                 drop(video);
                 drop(sdl);
                 let outcome=theme::scope(ui.theme(),||pause::run_detached_portable(&ui.catalog,id,ui.game_fps()));
-                if let Err(e)=&outcome {eprintln!("Felivium: {e}");}
+                if let Err(e)=&outcome {
+                    eprintln!("Felivium: {e}");
+                    *session_failed = true;
+                }
                 ui.finish_session(id,outcome);
                 return Ok(true);
             }

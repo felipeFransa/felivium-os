@@ -1,0 +1,24 @@
+[Unit]
+Description=Felivium OS
+After=firstboot.service recovery-check.service
+RequiresMountsFor=/boot
+ConditionPathExists=!/boot/firstboot.sh
+Wants=boot_volume.service
+
+[Service]
+Type=simple
+User=ark
+WorkingDirectory=/opt/felivium
+ExecStart=/opt/felivium/supervisor.sh
+Environment=SDL_VIDEO_EGL_DRIVER=libEGL.so
+LimitNICE=-20
+Restart=no
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVTDisallocate=no
+
+[Install]
+WantedBy=multi-user.target

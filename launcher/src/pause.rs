@@ -287,6 +287,53 @@ fn desktop_native_command(catalog:&Catalog,id:usize,label:&str,fps:bool)->Result
 }
 
 pub(super) fn run_detached_portable(catalog:&Catalog,id:usize,fps:bool)->Result<(),String> {
+    // Pilot: change only mGBA on the console. Leave the known-good emulator
+    // and the system-wide recovery marker in place for all other launches.
+    let enabled=Path::new("/roms/felivium/pausa-propria-ativa").is_file();
+    let frontend=Path::new("/opt/felivium/retroarch-pausa-rk3326");
+    if enabled && frontend.is_file()
+        && matches!(catalog.portable_pause_target(id),Some(("GBA",_,_))) {
+        let start=Instant::now();
+        let result=run_checked_rk3326_pause(catalog,id,fps,frontend,"GBA",false,false);
+        if result.is_ok() || start.elapsed()>=Duration::from_secs(6) {
+            return result;
+        }
+        eprintln!("Felivium: pausa GBA indisponível; usando RetroArch padrão: {}",result.unwrap_err());
+        return run_with_fps(catalog,id,fps,run_session_command);
+    }
+    // Explicit trial switch: enables only the separately qualified ARM64
+    // routes. Recovery marker still controls the pre-existing paths below.
+    if Path::new("/roms/felivium/pausa-propria-expansao").is_file() && frontend.is_file() {
+        if let Some(label)=catalog.tested_arm64_pause_label(id){
+            let start=Instant::now();
+            let result=run_checked_rk3326_pause(catalog,id,fps,frontend,label,false,false);
+            if result.is_ok() || start.elapsed()>=Duration::from_secs(6) {
+                return result;
+            }
+            eprintln!("Felivium: pausa {label} indisponível; usando RetroArch padrão: {}",result.unwrap_err());
+            return run_with_fps(catalog,id,fps,run_session_command);
+        }
+    }
+    if Path::new("/roms/felivium/pausa-propria-expansao").is_file()
+        && !Path::new("/roms/felivium/pausa-compatibilidade-padrao").exists()
+        && let Some((label,armhf,stock_video))=catalog.remaining_pause_target(id)
+    {
+        let start=Instant::now();
+        let result=run_checked_rk3326_pause(catalog,id,fps,frontend,label,armhf,stock_video);
+        let status=if result.is_ok() {"emulador Felivium encerrou normalmente"}
+            else if start.elapsed()<Duration::from_secs(6) {"fallback padrão"}
+            else {"sessão encerrada com erro"};
+        // Useful verification across card moves, without recording ROM names,
+        // username, save contents or console settings.
+        if let Ok(mut log)=fs::OpenOptions::new().append(true).create(true)
+            .open("/roms/felivium/pausa-compatibilidade.txt") {
+            if log.metadata().is_ok_and(|m|m.len()<64*1024){
+                let _=writeln!(log,"{label}: {status}");
+            }
+        }
+        if result.is_ok() || start.elapsed()>=Duration::from_secs(6) { return result; }
+        return run_with_fps(catalog,id,fps,run_session_command);
+    }
     if !Path::new("/boot/FELIVIUM-STOCK-RA").exists(){
         if let Some((_,exe,stock))=catalog.portable_pause_target(id){
             if Path::new(exe).is_file(){
@@ -296,6 +343,83 @@ pub(super) fn run_detached_portable(catalog:&Catalog,id:usize,fps:bool)->Result<
         }
     }
     run_with_fps(catalog,id,fps,run_session_command)
+}
+
+fn run_checked_rk3326_pause(
+    catalog:&Catalog,id:usize,fps:bool,frontend:&Path,label:&str,armhf:bool,stock_video:bool
+)->Result<(),String> {
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temp=std::env::temp_dir().join(format!("felivium-rk3326-pausa-{}-{stamp}",std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&temp).map_err(|e|e.to_string())?;
+    let files=Files{config:temp.join("retroarch.cfg"),temp,state:PathBuf::new()};
+    let graphics=if stock_video {""} else {"video_driver = \"gl\"\nvideo_context_driver = \"kms\"\n"};
+    let overlay=visual_config(fps)+graphics+concat!(
+        "input_exit_emulator_btn = \"nul\"\n",
+        "input_menu_toggle_btn = \"13\"\n",
+        "quit_on_close_content = \"2\"\n",
+    );
+    fs::write(&files.config,overlay).map_err(|e|e.to_string())?;
+    let config=files.config.to_str().filter(|p|!p.contains('|')).ok_or("Pasta temporária incompatível")?;
+    // Reuse every argument from the working route, including the original
+    // configuration. Do not override SRAM, states, paths or auto-resume.
+    let regular=catalog.command_with_session_config(id,config,false)?;
+    let verified_arm=if armhf {Some(stage_armhf_frontend(&files.temp)?)} else {None};
+    let mut candidate=Command::new(verified_arm.as_deref().unwrap_or(frontend));
+    candidate.args(regular.get_args());
+    if let Some(cwd)=regular.get_current_dir(){ candidate.current_dir(cwd); }
+    for (k,v) in regular.get_envs(){
+        if let Some(v)=v { candidate.env(k,v); } else { candidate.env_remove(k); }
+    }
+    candidate.env("FELIVIUM_QUICK_MENU","1").env("FELIVIUM_UI_FOCO","1")
+        .env("FELIVIUM_UI_PLATAFORMA",label).env("FELIVIUM_PALETTE",theme::active().id())
+        .env("SDL_VIDEO_EGL_DRIVER","libEGL.so");
+    if let Err(error)=configure_capture_dir(&mut candidate,super::media_dir("capturas").as_deref()){
+        eprintln!("Felivium capturas: {error}");
+    }
+    if label=="GBA" {
+        if let Some(dir)=super::media_dir("conquistas"){
+            if fs::create_dir_all(&dir).is_ok(){ candidate.env("FELIVIUM_TROFEUS_DIR",dir); }
+        }
+    }
+    run_session_command(Ok(candidate))
+}
+
+fn stage_armhf_frontend(tmp:&Path)->Result<PathBuf,String>{
+    // Pin both binaries to the signed launcher. Leave the one used by the
+    // previous launcher intact so rollback does not disturb PS1 or N64.
+    const CANDIDATE:&str="3901e10290d2fcff450ddd0ffb1d70bde733caa5bfa36ca94e2e118119222e9b";
+    const PREVIOUS:&str="1213c6e49359b9a13f1c086bb5bcbd725ec0b32943c3486765c86a9989a198bf";
+    let source=Path::new("/roms/felivium/atualizacao");
+    match stage_verified_frontend(tmp,&source.join("retroarch32-010.elf"),"retroarch32-010",CANDIDATE) {
+        Ok(exe)=>Ok(exe),
+        Err(e)=>{
+            eprintln!("Felivium: mantendo o emulador ARMHF anterior: {e}");
+            stage_verified_frontend(tmp,&source.join("retroarch32.elf"),"retroarch32",PREVIOUS)
+        }
+    }
+}
+
+fn stage_verified_frontend(tmp:&Path,source:&Path,name:&str,expected:&str)->Result<PathBuf,String>{
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt,PermissionsExt};
+    const MAX:u64=16*1024*1024;
+    let desc=fs::File::open(source).map_err(|_|"Pausa ARMHF não copiada no cartão")?;
+    if !desc.metadata().is_ok_and(|m|m.is_file() && m.len()<=MAX){
+        return Err("Pausa ARMHF com tamanho inválido".into());
+    }
+    let exe=tmp.join(name);
+    let mut out=fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&exe).map_err(|e|e.to_string())?;
+    let size=std::io::copy(&mut desc.take(MAX+1),&mut out).map_err(|e|e.to_string())?;
+    if size>MAX{return Err("Pausa ARMHF com tamanho inválido".into());}
+    drop(out);
+    let hash=Command::new("/usr/bin/sha256sum").arg(&exe).output().map_err(|e|e.to_string())?;
+    if !hash.status.success() || !String::from_utf8_lossy(&hash.stdout)
+        .split_ascii_whitespace().next().is_some_and(|value|value==expected) {
+        return Err("Pausa ARMHF não coincide com a versão assinada".into());
+    }
+    fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?;
+    Ok(exe)
 }
 
 fn visual_config(fps:bool)->String {
@@ -576,3 +700,4 @@ mod tests {
         assert_eq!(parse_response("LOAD_STATE_SLOT 0 OK"),Some(Response::Load(true)));
     }
 }
+

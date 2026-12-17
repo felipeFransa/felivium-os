@@ -1,8 +1,12 @@
 use serde::Deserialize;
 use crate::theme;
-use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, process::Command};
+#[path="library_scan.rs"]
+mod library_scan;
+pub(super) use library_scan::ScanResult;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+use std::{collections::{HashMap,HashSet}, fs, io::{Read, Write}, path::{Path, PathBuf}, process::Command};
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Category { Ps1, Gba, Snes, Ports, Other }
 
@@ -10,7 +14,7 @@ enum Category { Ps1, Gba, Snes, Ports, Other }
 #[serde(rename_all="snake_case")]
 enum Native { Duckstation }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(rename_all="snake_case")]
 enum Runner { #[default] Retroarch, Retroarch32, Darkosen, Darkosen32 }
 
@@ -20,6 +24,7 @@ enum Launch {
     Demo {},
     Retroarch { rom: PathBuf, core: PathBuf, #[serde(default)] runner: Runner },
     Standalone { app: Native, rom: PathBuf, executable: PathBuf },
+    Port { entry: PathBuf, sha256: String },
     Unconfigured {},
 }
 
@@ -73,6 +78,7 @@ pub(super) struct Catalog {
     base: PathBuf,
     history: Option<PathBuf>,
     favorites_file: Option<PathBuf>,
+    scanned:HashMap<String,library_scan::FileStamp>,
 }
 
 impl Catalog {
@@ -100,6 +106,10 @@ impl Catalog {
             if game.description.as_ref().is_some_and(|text|text.chars().count()>2048 || text.chars().any(char::is_control)) {
                 return Err(format!("Descrição inválida no jogo {}",game.id));
             }
+            if matches!(game.launch, Launch::Port {..}) &&
+                (!matches!(game.category,Category::Ports) || game.platform != "Ports") {
+                return Err("Ports cadastrados devem usar a plataforma Ports e categoria ports.".into());
+            }
             if game.title.trim().is_empty() || game.short.trim().is_empty() {
                 return Err(format!("Nome vazio no jogo {}",game.id));
             }
@@ -117,7 +127,7 @@ impl Catalog {
                 return Err(format!("A tela inicial aponta para um jogo inexistente: {id}"));
             }
         }
-        Ok(Self { home, imported: manifest.imported, games: manifest.games, base, history: None, favorites_file:None })
+        Ok(Self { home, imported: manifest.imported, games: manifest.games, base, history: None, favorites_file:None, scanned:HashMap::new() })
     }
 
     pub fn demo() -> Self {
@@ -152,7 +162,7 @@ impl Catalog {
     }
 
     pub fn can_resume(&self, id: usize) -> bool {
-        self.games.get(id).is_some_and(|game| match &game.launch {
+        self.games.get(id).is_some_and(|game| self.verify_scan_item(game) && match &game.launch {
             Launch::Retroarch {rom,core,..} => self.file(rom,"jogo").is_ok() && self.file(core,"núcleo").is_ok(),
             Launch::Standalone {rom,executable,..} => self.file(rom,"jogo").is_ok() && self.file(executable,"emulador").is_ok(),
             _ => false,
@@ -220,8 +230,21 @@ impl Catalog {
         portable_pause_profile(runner,&game.platform,core.file_name()?.to_str()?)
     }
 
+    pub fn tested_arm64_pause_label(&self,id:usize)->Option<&'static str>{
+        let game=self.games.get(id)?;
+        let Launch::Retroarch{runner:Runner::Darkosen,core,..}=&game.launch else {return None;};
+        tested_arm64_pause_label(&game.platform,core.file_name()?.to_str()?)
+    }
+
+    pub fn remaining_pause_target(&self,id:usize)->Option<(&'static str,bool,bool)>{
+        let game=self.games.get(id)?;
+        let Launch::Retroarch{runner,core,..}=&game.launch else {return None;};
+        remaining_pause_target(runner,&game.platform,core.file_name()?.to_str()?)
+    }
+
     pub fn command_with_portable_native_pause(&self,id:usize,profile:&Path)->Result<Command,String>{
         let (label,exe,stock)=self.portable_pause_target(id).ok_or("Núcleo sem pausa Felivium")?;
+        if !self.verify_scan_item(&self.games[id]) {return Err("Arquivo reexaminado mudou. Reabra a biblioteca para conferir.".into());}
         let Launch::Retroarch{rom,core,..}=&self.games[id].launch else {unreachable!()};
         let rom=self.file(rom,"arquivo do jogo")?;
         let core=self.file(core,"núcleo do RetroArch")?;
@@ -286,6 +309,7 @@ impl Catalog {
 
     fn session_command(&self,id:usize,session_overlay:Option<(&str,bool)>)->Result<Command,String>{
         let game = self.games.get(id).ok_or("Jogo não encontrado no catálogo")?;
+        if !self.verify_scan_item(game) {return Err("Arquivo reexaminado mudou. Reabra a biblioteca para conferir.".into());}
         match &game.launch {
             Launch::Demo {} => {
                 let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -349,6 +373,15 @@ impl Catalog {
                 }
                 command.arg(rom).current_dir(parent);
                 Ok(command)
+            }
+            Launch::Port {entry,sha256} => {
+                let root=if crate::portable_runtime() {
+                    PathBuf::from("/roms/ports/felivium")
+                } else {
+                    self.base.canonicalize().map_err(|_|"Pasta do catálogo de ports não encontrada.")?
+                        .join("ports/felivium")
+                };
+                crate::port::command(&root,entry,sha256)
             }
             Launch::Unconfigured {} => Err("Jogo ainda não configurado".into()),
         }
@@ -437,6 +470,34 @@ pub(super) fn test() {
     assert!(Catalog::parse(&manifest.to_string(),PathBuf::from(".")).is_err());
 }
 
+pub(super) fn ports_smoke(canvas:&mut sdl2::render::Canvas<sdl2::video::Window>) -> Result<(),String> {
+    let temp=std::env::temp_dir().join(format!("felivium-ports-smoke-{}",std::process::id()));
+    let bundle=temp.join("ports/felivium/Port-De-Teste");
+    let err=|e:std::io::Error|e.to_string();
+    fs::create_dir(&temp).map_err(err)?;
+    let result=(||{
+        fs::create_dir_all(&bundle).map_err(err)?;
+        let file=bundle.join("iniciar.sh");
+        fs::write(&file,b"#!/bin/bash\nprintf 'ok' > retorno.txt\n").map_err(err)?;
+        let out=Command::new("/usr/bin/sha256sum").arg(&file).output().map_err(err)?;
+        let value=String::from_utf8_lossy(&out.stdout);
+        let sha=value.split_whitespace().next().ok_or("Sem SHA-256 de teste")?;
+        let mut manifest:serde_json::Value=serde_json::from_str(include_str!("../assets/catalogo-demo.json")).unwrap();
+        manifest["games"][0]["platform"]=serde_json::json!("Ports");
+        manifest["games"][0]["category"]=serde_json::json!("ports");
+        manifest["games"][0]["launch"]=serde_json::json!({"kind":"port","entry":"Port-De-Teste/iniciar.sh","sha256":sha});
+        let catalog=Catalog::parse(&manifest.to_string(),temp.clone())?;
+        crate::run_session(catalog.command(0),canvas)?;
+        if fs::read_to_string(bundle.join("retorno.txt")).map_err(err)?!="ok" {
+            return Err("O port de teste não voltou ao Felivium.".into());
+        }
+        Ok(())
+    })();
+    let _=fs::remove_dir_all(temp);
+    result
+}
+
+
 // Shared visual front end, selecting exactly the same cores as the imported catalogue.
 // Archives and save locations are still resolved by the existing runner/profile.
 fn portable_pause_profile(runner:&Runner,platform:&str,core:&str)->Option<(&'static str,&'static str,Option<&'static str>)>{
@@ -467,4 +528,71 @@ fn pausa_visual_so_nos_nucleos_originais_do_catalogo(){
     assert!(portable_pause_profile(&Runner::Darkosen32,"PS1","pcsx_rearmed_rumble_libretro.so").unwrap().1.ends_with("32-felivium"));
     assert!(portable_pause_profile(&Runner::Darkosen,"PS1","pcsx_rearmed_rumble_libretro.so").is_none());
     assert!(portable_pause_profile(&Runner::Darkosen,"NES","fceumm_libretro.so").is_none());
+}
+
+fn tested_arm64_pause_label(platform:&str,core:&str)->Option<&'static str>{
+    // Only pairs that ran 90 frames on the exact RK3326 candidate under
+    // AArch64 QEMU. This does not qualify DRM/KMS or controller input.
+    match (platform,core){
+        ("Game Boy"|"GB","gambatte_libretro.so")=>Some("GB"),
+        ("Game Boy Color"|"GBC","gambatte_libretro.so")=>Some("GBC"),
+        ("NES","nestopia_libretro.so")=>Some("NES"),
+        ("Famicom","nestopia_libretro.so")=>Some("Famicom"),
+        ("Mega Drive","genesis_plus_gx_libretro.so")=>Some("Mega Drive"),
+        ("Game Gear","genesis_plus_gx_libretro.so")=>Some("Game Gear"),
+        ("PC Engine","mednafen_pce_fast_libretro.so")=>Some("PC Engine"),
+        ("Neo Geo","fbneo_libretro.so")=>Some("Neo Geo"),
+        ("CPS-1","fbneo_libretro.so")=>Some("CPS-1"),
+        ("CPS-2","fbneo_libretro.so")=>Some("CPS-2"),
+        ("CPS-3","fbneo_libretro.so")=>Some("CPS-3"),
+        ("Atari 2600","stella2014_libretro.so")=>Some("Atari 2600"),
+        ("Atari 5200","atari800_libretro.so")=>Some("Atari 5200"),
+        ("ColecoVision","gearcoleco_libretro.so")=>Some("ColecoVision"),
+        ("MAME 2003","mame2003_plus_libretro.so")=>Some("MAME 2003"),
+        ("MSX","fmsx_libretro.so")=>Some("MSX"),
+        ("Sega 32X","picodrive_libretro.so")=>Some("Sega 32X"),
+        _=>None,
+    }
+}
+
+#[test]
+fn expansion_does_not_switch_unqualified_pairs(){
+    assert_eq!(tested_arm64_pause_label("CPS-3","fbneo_libretro.so"),Some("CPS-3"));
+    assert_eq!(tested_arm64_pause_label("Game Gear","genesis_plus_gx_libretro.so"),Some("Game Gear"));
+    for (platform,core) in [("GBA","mgba"),("PS1","pcsx_rearmed_rumble"),
+        ("Nintendo 64","parallel_n64"),("Dreamcast","flycast"),("PSP","ppsspp"),
+        ("SNES","snes9x"),("NES","fceumm"),("CPS-3","mame2003_plus")] {
+        assert_eq!(tested_arm64_pause_label(platform,&format!("{core}_libretro.so")),None);
+    }
+}
+
+fn remaining_pause_target(runner:&Runner,platform:&str,core:&str)->Option<(&'static str,bool,bool)>{
+    // Tuple: UI label, ARMHF executable, preserve stock graphics driver.
+    match (runner,platform,core) {
+        (Runner::Darkosen,"SNES","snes9x_libretro.so")=>Some(("SNES",false,false)),
+        (Runner::Darkosen,"Super Famicom","snes9x_libretro.so")=>Some(("Super Famicom",false,false)),
+        (Runner::Darkosen,"SNES Hacks","snes9x_libretro.so")=>Some(("SNES Hacks",false,false)),
+        (Runner::Darkosen,"PSP","ppsspp_libretro.so")=>Some(("PSP",false,true)),
+        (Runner::Darkosen,"Dreamcast","flycast_libretro.so")=>Some(("Dreamcast",false,true)),
+        (Runner::Darkosen32,"PS1","pcsx_rearmed_rumble_libretro.so")=>Some(("PS1",true,false)),
+        (Runner::Darkosen32,"Nintendo 64","parallel_n64_libretro.so")=>Some(("Nintendo 64",true,true)),
+        _=>None,
+    }
+}
+
+#[test]
+fn sete_rotas_preservam_nucleo_arquitetura_e_video_quando_necessario(){
+    for (runner,platform,core,armhf,gpu) in [
+        (Runner::Darkosen,"SNES","snes9x",false,false),
+        (Runner::Darkosen,"Super Famicom","snes9x",false,false),
+        (Runner::Darkosen,"SNES Hacks","snes9x",false,false),
+        (Runner::Darkosen32,"PS1","pcsx_rearmed_rumble",true,false),
+        (Runner::Darkosen32,"Nintendo 64","parallel_n64",true,true),
+        (Runner::Darkosen,"PSP","ppsspp",false,true),
+        (Runner::Darkosen,"Dreamcast","flycast",false,true),
+    ] {
+        assert_eq!(remaining_pause_target(&runner,platform,&format!("{core}_libretro.so")),Some((platform,armhf,gpu)));
+    }
+    assert!(remaining_pause_target(&Runner::Darkosen,"Nintendo 64","parallel_n64_libretro.so").is_none());
+    assert!(remaining_pause_target(&Runner::Darkosen,"SNES","snes9x2010_libretro.so").is_none());
 }

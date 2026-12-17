@@ -11,7 +11,7 @@ from integrar_pokemon_imagem import (
     ARCHIVE, BLOCK, IMG, LENGTH, MCOPY, NAME, OFFSET, SIZE, WORK,
     digest, inventory, manifest, regular, sync,
 )
-from integrar_menus_imagem import check_elf
+from verificar_elf_felivium import check_elf
 
 EXPECTED = "43e3bb99411b850d51d65a24ebb75099a5c946c510a6231ffae0b6c60fb573bf"
 LAUNCHER = WORK/"Felivium-Captura-Teste/ports/felivium/felivium-launcher"

@@ -1,3 +1,6 @@
+#[path="wifi_persistence.inc"]
+mod persistence;
+
 use std::{io::Write, process::{Command, Stdio}, sync::mpsc, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,37 +93,57 @@ impl Nm {
         self.call("12",&["-f","SSID,BSSID,SIGNAL,SECURITY","device","wifi","list","--rescan","yes"],None)
             .map(|text|parse_networks(&text))
     }
-    fn connect(&self, n:&Network, mut password:Vec<u8>)->Result<(),&'static str> {
-        let result=self.activate(n,&password);
-        password.fill(0);
+    fn connect(&self,n:&Network,mut password:Vec<u8>,remember:bool)->Result<(),&'static str> {
+        let result=self.activate(n,&password,remember,persistence::remember);
+        for byte in &mut password {unsafe{std::ptr::write_volatile(byte,0);}}
         result
     }
-    fn activate(&self,n:&Network,password:&[u8])->Result<(),&'static str> {
-        if password.is_empty() {
-            return self.call("30",&["device","wifi","connect",&n.bssid],None).map(|_|());
+    fn activate(&self,n:&Network,password:&[u8],remember:bool,
+                persist:impl FnOnce(&str,&[u8])->Result<(),&'static str>)->Result<(),&'static str> {
+        if !n.open() {
+            if !n.personal() {return Err("Esta segurança Wi-Fi não é suportada");}
+            if password.is_empty() {
+                if remember {return Err("Digite a senha para lembrar esta rede");}
+                return self.call("30",&["device","wifi","connect",&n.bssid],None).map(|_|());
+            }
+            if !valid_pass(password) {return Err("Use de 8 a 63 caracteres ou 64 dígitos hexadecimais");}
+        } else if !password.is_empty() {
+            return Err("Rede aberta não precisa de senha");
         }
-        if !n.personal() {return Err("Esta segurança Wi-Fi não é suportada");}
-        if !valid_pass(password) {return Err("Use de 8 a 63 caracteres ou 64 dígitos hexadecimais");}
         let id=std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_|"Perfil temporário indisponível")?;
         let id=id.trim();
-        let key=if n.security.contains("WPA3") && !n.security.contains("WPA2") {"sae"} else {"wpa-psk"};
-        self.call("5",&["connection","add","save","no","type","wifi","ifname","*",
-            "ssid",&n.ssid,"con-name","Felivium (sessão)","connection.uuid",id,
-            "connection.autoconnect","no","wifi-sec.key-mgmt",key,"wifi-sec.psk-flags","2"],None)?;
-        let mut secret=b"802-11-wireless-security.psk:".to_vec();
-        secret.extend_from_slice(password);
-        secret.push(b'\n');
-        let result=self.call("30",&["connection","up","uuid",id,"ap",&n.bssid,"passwd-file","/dev/stdin"],Some(&secret)).map(|_|());
-        secret.fill(0);
-        if result.is_err() {let _=self.call("5",&["connection","delete","uuid",id],None);}
-        result
+        let name=if remember {format!("Felivium Wi-Fi: {}",n.ssid)} else {"Felivium (sessão)".to_owned()};
+        let mut add=vec!["connection","add","save","no","type","wifi","ifname","*",
+            "ssid",&n.ssid,"con-name",&name,"connection.uuid",id,"connection.autoconnect","no"];
+        if !n.open(){
+            let key=if n.security.contains("WPA3") && !n.security.contains("WPA2") {"sae"} else {"wpa-psk"};
+            add.extend(["wifi-sec.key-mgmt",key,"wifi-sec.psk-flags","2"]);
+        }
+        self.call("5",&add,None)?;
+        let mut up=vec!["connection","up","uuid",id,"ap",&n.bssid];
+        let mut secret=Vec::new();
+        if !n.open(){
+            secret.extend_from_slice(b"802-11-wireless-security.psk:");
+            secret.extend_from_slice(password);
+            secret.push(b'\n');
+            up.extend(["passwd-file","/dev/stdin"]);
+        }
+        let result=self.call("30",&up,(!secret.is_empty()).then_some(&secret[..]));
+        for byte in &mut secret {unsafe{std::ptr::write_volatile(byte,0);}}
+        if let Err(e)=result {
+            let _=self.call("5",&["connection","delete","uuid",id],None);
+            return Err(e);
+        }
+        if remember {persist(id,password)?;}
+        Ok(())
     }
+
 }
 pub fn valid_pass(pass:&[u8])->bool {
     (8..=63).contains(&pass.len()) && pass.iter().all(|b|(32..=126).contains(b))
         || pass.len()==64 && pass.iter().all(|b|b.is_ascii_hexdigit())
 }
-pub enum Action {Status, Scan, Toggle(bool), Connect(Network, Vec<u8>)}
+pub enum Action {Status, Scan, Toggle(bool), Connect(Network, Vec<u8>, bool)}
 pub struct Wifi {
     pub state:State, pub networks:Vec<Network>, pub notice:Option<&'static str>,
     active: bool, backend:Nm, pending:Option<mpsc::Receiver<Reply>>, checked:Option<Instant>,
@@ -154,7 +177,13 @@ impl Wifi {
                     reply.notice=nm.call("6",&["radio","wifi",if on{"on"}else{"off"}],None).err();
                     reply.networks=Some(Vec::new());
                 },
-                Action::Connect(n,pass)=>{reply.notice=nm.connect(&n,pass).err();}
+                Action::Connect(n,pass,remember)=>{
+                    reply.notice=match nm.connect(&n,pass,remember) {
+                        Ok(()) if remember=>Some("Rede lembrada. Reconexão automática ativada."),
+                        Ok(())=>None,
+                        Err(e)=>Some(e),
+                    };
+                }
             }
             reply.state=nm.state();
             let _=send.send(reply);
@@ -211,10 +240,66 @@ exit 7
         let path=fixture.to_str().unwrap().to_owned().leak();
         let backend=Nm(path);
         let network=Network{ssid:"Teste".into(),bssid:"AA:BB:CC:DD:EE:FF".into(),signal:90,security:"WPA2".into()};
-        let result=backend.connect(&network,b"teste:12345".to_vec());
+        let result=backend.connect(&network,b"teste:12345".to_vec(),false);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(result,Ok(()));
     }
+    #[test]
+    fn keeps_session_temporary_until_successful_opt_in() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root=std::env::temp_dir().join(format!("felivium-nmcli-remember-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture=root.join("fake-nmcli");
+        fs::write(&fixture,r#"#!/bin/sh
+set -eu
+log="$0.log"
+shift 5
+printf '%s\n' "$1 $2" >> "$log"
+case "$1 $2" in
+  "connection add")
+      case "$*" in *"save no"*"autoconnect no"*) :;; *) exit 1;; esac
+      case "$*" in *"teste:12345"*) exit 1;; esac
+      printf '%s\n' "$*" >> "$log"
+      exit 0;;
+  "connection up")
+      if test -f "$0.reject"; then exit 2; fi
+      case "$*" in
+        *"passwd-file /dev/stdin")
+          IFS= read -r password
+          test "$password" = '802-11-wireless-security.psk:teste:12345';;
+        *) exit 0;;
+      esac
+      ;;
+  "connection delete") exit 0;;
+  *) exit 1;;
+esac
+"#).unwrap();
+        fs::set_permissions(&fixture,fs::Permissions::from_mode(0o700)).unwrap();
+        let path=fixture.to_str().unwrap().to_owned().leak();
+        let backend=Nm(path);
+        let log=root.join("fake-nmcli.log");
+        let n=Network{ssid:"Teste".into(),bssid:"AA:BB:CC:DD:EE:FF".into(),signal:90,security:"WPA2".into()};
+        assert_eq!(backend.activate(&n,b"teste:12345",false,|_,_|panic!("sessão gravada")),Ok(()));
+        fs::write(&log,"").unwrap();
+        assert_eq!(backend.activate(&n,b"teste:12345",true,|uuid,pass|{
+            let ordered=fs::read_to_string(&log).unwrap();
+            assert!(ordered.ends_with("connection up\n"));
+            assert!(ordered.contains(uuid));
+            assert!(!ordered.contains("teste:12345"));
+            assert_eq!(pass,b"teste:12345");
+            Ok(())
+        }),Ok(()));
+        assert_eq!(backend.activate(&n,b"teste:12345",true,|_,_|Err("mock refused")),Err("mock refused"));
+        assert!(!fs::read_to_string(&log).unwrap().contains("connection delete"));
+        fs::write(root.join("fake-nmcli.reject"),"").unwrap();
+        assert!(backend.activate(&n,b"teste:12345",true,|_,_|panic!("perfil inválido gravado")).is_err());
+        assert!(fs::read_to_string(&log).unwrap().ends_with("connection delete\n"));
+        fs::remove_file(root.join("fake-nmcli.reject")).unwrap();
+        let open=Network{security:"--".into(),..n};
+        assert_eq!(backend.activate(&open,b"",true,|_,pass|{assert!(pass.is_empty());Ok(())}),Ok(()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn network_fields_and_sorting() {
         let text=r"Casa\:5G:11\:22\:33\:44\:55\:66:70:WPA2
@@ -232,3 +317,4 @@ Enterprise:44\:22\:33\:44\:55\:66:35:WPA2 802.1X
         assert!(!valid_pass(b"uma\nsenha") && !valid_pass(&[b'g';64]));
     }
 }
+

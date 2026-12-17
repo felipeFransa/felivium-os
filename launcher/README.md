@@ -59,13 +59,18 @@ L1/R1 no controle SDL2 ou Q/E no teclado alternam Início, Biblioteca, Apps e Si
 
 ## Energia
 
-Abra o menu lateral com Start + Select e escolha **Energia**. As ações
-**Voltar ao menu original**, **Reiniciar console** e **Desligar console**
-mostram confirmação com **Cancelar** inicialmente selecionado. No Ubuntu
-elas são simulações: não há chamada ao sistema nem ao EmulationStation.
-Em **Avançado → Reiniciar Felivium**, a confirmação reabre a interface sem
-reiniciar o computador ou mexer nos saves. Preferências apenas da sessão
-voltam aos valores iniciais.
+Abra o menu lateral com Start + Select e escolha **Energia**. Reiniciar e
+desligar pedem confirmação. **Avançado → Abrir recuperação Felivium** só
+fica disponível sob o serviço independente; não abre outro frontend.
+No Ubuntu, as ações de energia são simulações.
+
+- **Biblioteca → Reexaminar** pré-visualiza arquivos avulsos de rotas conhecidas.
+  Após confirmar, inclui os resultados só na sessão, sem alterar o catálogo.
+- **Configurações → Controles → Testar controle** mostra botões e analógicos,
+  sem gravar mapeamentos. **Armazenamento** consulta o cartão montado.
+- **Aplicativos → Atualizações → Manutenção** verifica o pacote local sem instalar.
+- **Ports** fica junto dos consoles. O catálogo só abre entradas locais
+  previamente cadastradas e verificadas.
 
 ## Pausa lateral (demonstração)
 

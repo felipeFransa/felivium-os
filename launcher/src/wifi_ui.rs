@@ -3,8 +3,9 @@ use shell_wifi::{Action, Network, State, Wifi};
 
 const KEYS:&[u8]=b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const COLS:usize=12;
-const SUBMIT:usize=96;
-struct Password { network:Network, value:Vec<u8>, cell:usize }
+const REMEMBER:usize=KEYS.len();
+const SUBMIT:usize=REMEMBER+1;
+struct Password { network:Network, value:Vec<u8>, cell:usize, remember:bool }
 impl Drop for Password {fn drop(&mut self){self.value.fill(0);}}
 
 pub(super) struct WifiView {
@@ -30,7 +31,7 @@ impl WifiView {
         self.backend.request(Action::Status);
     }
     pub fn input(&mut self,text:&str) {
-        if let Some(input)=&mut self.secret {
+        if let Some(input)=&mut self.secret && !input.network.open() {
             for c in text.bytes().filter(|b|(32..=126).contains(b)) {
                 if input.value.len()<64 {input.value.push(c);}
             }
@@ -43,20 +44,29 @@ impl WifiView {
             let yes=matches!(k,Keycode::Return|Keycode::KpEnter);
             match k {
                 Keycode::Backspace=>{if let Some(tail)=secret.value.last_mut(){*tail=0;}secret.value.pop();}
-                Keycode::Left if secret.cell<SUBMIT=>secret.cell=secret.cell.saturating_sub(1),
-                Keycode::Right if secret.cell<SUBMIT=>secret.cell=(secret.cell+1).min(KEYS.len()-1),
-                Keycode::Up=>secret.cell=if secret.cell==SUBMIT {KEYS.len()-1} else {secret.cell.saturating_sub(COLS)},
-                Keycode::Down=>secret.cell=if secret.cell>=KEYS.len()-COLS {SUBMIT}else{secret.cell+COLS},
-                _ if yes && secret.cell!=SUBMIT=>{
+                Keycode::Left if secret.cell<REMEMBER=>secret.cell=secret.cell.saturating_sub(1),
+                Keycode::Right if secret.cell<REMEMBER=>secret.cell=(secret.cell+1).min(KEYS.len()-1),
+                Keycode::Up=>secret.cell=match secret.cell {
+                    SUBMIT=>REMEMBER, REMEMBER if !secret.network.open()=>KEYS.len()-1,
+                    REMEMBER=>REMEMBER, cell=>cell.saturating_sub(COLS),
+                },
+                Keycode::Down=>secret.cell=match secret.cell {
+                    REMEMBER|SUBMIT=>SUBMIT, cell if cell>=KEYS.len()-COLS=>REMEMBER, cell=>cell+COLS,
+                },
+                _ if yes && secret.cell==REMEMBER=>{secret.remember=!secret.remember;self.notice=None;}
+                _ if yes && secret.cell<SUBMIT=>{
                     if secret.value.len()<64 {secret.value.push(KEYS[secret.cell]);}
                 }
                 _ if yes=>{
                     if self.backend.busy(){return;}
+                    if secret.remember && !secret.network.open() && secret.value.is_empty() {
+                        self.notice=Some("Digite a senha para lembrar a rede");return;
+                    }
                     if !secret.value.is_empty() && !shell_wifi::valid_pass(&secret.value) {
                         self.notice=Some("Senha: 8 a 63 caracteres, ou 64 dígitos hexadecimais");return;
                     }
                     let mut entry=self.secret.take().unwrap();
-                    self.backend.request(Action::Connect(entry.network.clone(),std::mem::take(&mut entry.value)));
+                    self.backend.request(Action::Connect(entry.network.clone(),std::mem::take(&mut entry.value),entry.remember));
                     self.notice=None;
                 }
                 _=>{},
@@ -83,8 +93,10 @@ impl WifiView {
                     _ if !self.portable=>self.notice=Some("A conexão pelo Felivium só é habilitada no portátil."),
                     _=>{
                         let n=self.backend.networks[self.cursor-2].clone();
-                        if n.open(){self.backend.request(Action::Connect(n,Vec::new()));}
-                        else if n.personal(){self.secret=Some(Password{network:n,value:Vec::new(),cell:0});}
+                        if n.open() || n.personal(){
+                            let cell=if n.open(){REMEMBER}else{0};
+                            self.secret=Some(Password{network:n,value:Vec::new(),cell,remember:false});
+                        }
                         else {self.notice=Some("Tipo de segurança não suportado nesta versão.");}
                     }
                 }
@@ -105,7 +117,9 @@ impl WifiView {
         };
         say!(c,t,&label,22,true,981,108,1.0,theme::palette().accent);
         if let Some(secret)=&self.secret {
-            say!(c,t,&format!("Senha de {}",short(&secret.network.ssid,30)),27,true,46,174,0.0,WHITE);
+            let title=if secret.network.open() {"Rede aberta"} else {"Senha de"};
+            say!(c,t,&format!("{title} {}",short(&secret.network.ssid,30)),27,true,46,174,0.0,WHITE);
+            if !secret.network.open() {
             rounded(c,44,203,930,55,8,theme::palette().panel)?;
             let display=if secret.value.is_empty(){"Deixe em branco para tentar um perfil já salvo".to_string()}else{format!("{}  ({} caracteres)","•".repeat(secret.value.len().min(32)),secret.value.len())};
             say!(c,t,&display,21,false,64,231,0.0,MUTED);
@@ -115,9 +129,13 @@ impl WifiView {
                 let l=if ch==b' ' {"Espaço".to_string()} else {(ch as char).to_string()};
                 say!(c,t,&l,20,true,x+36,y+20,0.5,WHITE);
             }
+            }
+            box_focus(c,44,633,380,48,secret.cell==REMEMBER,if secret.cell==REMEMBER{theme::palette().selected}else{theme::palette().panel})?;
+            let remember=if secret.remember {"Lembrar esta rede: Sim"}else{"Lembrar esta rede: Não"};
+            say!(c,t,remember,22,true,63,657,0.0,WHITE);
             box_focus(c,716,633,250,48,secret.cell==SUBMIT,if secret.cell==SUBMIT{theme::palette().selected}else{theme::palette().panel})?;
             say!(c,t,"Conectar",24,true,841,657,0.5,WHITE);
-            if let Some(e)=self.notice {say!(c,t,e,18,false,45,659,0.0,theme::palette().accent);}
+            if let Some(e)=self.notice {say!(c,t,e,18,false,45,700,0.0,theme::palette().accent);}
             say!(c,t,"A  Digitar / confirmar  ·  X  Apagar  ·  B  Cancelar",19,false,46,724,0.0,MUTED);
             return Ok(());
         }
@@ -140,3 +158,4 @@ impl WifiView {
         foot(c,t,"Rede local, não é teste de internet","A  Selecionar  ·  B  Voltar")
     }
 }
+

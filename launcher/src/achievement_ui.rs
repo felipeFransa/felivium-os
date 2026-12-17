@@ -5,6 +5,7 @@ const TROPHIES:[(&str,&str,&str,Color);3]=[
     ("Vento na garrafa","Encontre o Gust Jar no primeiro templo.","Prata",Color::RGB(183,203,216)),
     ("O coração da floresta","Obtenha o Elemento Terra.","Ouro",Color::RGB(230,202,121)),
 ];
+const ART:&[u8]=include_bytes!(concat!(env!("OUT_DIR"), "/conquistas-minish.rgb"));
 
 pub(super) struct View{list:bool,selected:usize,detail:bool,game:usize, progress:[Option<u8>;2]}
 impl Default for View {
@@ -94,26 +95,15 @@ fn circle(c:&mut Canvas<Window>,t:&mut Lettering,x:i32,y:i32,percent:Option<u32>
     Ok(())
 }
 fn card_art(c:&mut Canvas<Window>,t:&mut Lettering,target:Rect)->Result<(),String>{
+    if ART.is_empty() {
+        let p=theme::palette();
+        rounded(c,target.x(),target.y(),target.width(),target.height(),12,p.panel)?;
+        return trophy(c,target.x()+target.width() as i32/2-30,target.y()+target.height() as i32/2-26,4,p.accent);
+    }
+
     if t.achievement_cover.is_none(){
         let mut tex=t.creator.create_texture_static(PixelFormatEnum::RGB24,277,88).map_err(|e|e.to_string())?;
-        // Arte geométrica original, sem recursos de jogos.
-        let mut art = [0_u8; 277 * 88 * 3];
-        for y in 0..88_i32 {
-            for x in 0..277_i32 {
-                let dx = (x - 138).abs();
-                let dy = (y - 44).abs();
-                let pixel = if dx * 2 + dy * 3 < 64 {
-                    [105, 208, 211]
-                } else if (dx * 2 + dy * 3 - 82).abs() < 4 {
-                    [68, 120, 135]
-                } else {
-                    [20 + (y / 8) as u8, 34 + (x / 24) as u8, 48 + (y / 7) as u8]
-                };
-                let i = (y * 277 + x) as usize * 3;
-                art[i..i + 3].copy_from_slice(&pixel);
-            }
-        }
-        tex.update(None,&art,277*3).map_err(|e|e.to_string())?;
+        tex.update(None,ART,277*3).map_err(|e|e.to_string())?;
         t.achievement_cover=Some(tex);
     }
     c.copy(t.achievement_cover.as_ref().expect("texture initialized"),None,target)

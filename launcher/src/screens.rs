@@ -6,13 +6,14 @@ const MENU: [(&str, &str); 6] = [
     ("⌂", "Início"), ("▤", "Biblioteca"), ("▦", "Aplicativos"),
     ("↓", "Downloads"), ("⚙", "Configurações"), ("⏻", "Energia"),
 ];
-const APPS: [(&str, &str, Tone); 4] = [
+const APPS: [(&str, &str, Tone); 6] = [
     ("Galeria", "▧", [63, 110, 160]), ("Música", "♫", [58, 124, 105]),
     ("Conquistas", "★", [115, 111, 70]), ("Felivium Store", "▦", [65, 100, 156]),
+    ("Atualizações", "↓", [57, 117, 135]), ("Ferramentas", "⚙", [63, 104, 126]),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Page { Home, Library, Details, Apps, Settings, Store, Gallery, Music, Achievements }
+pub(super) enum Page { Home, Library, Details, Apps, Settings, Store, Gallery, Music, Achievements, Updates, Tools }
 
 #[derive(Default)]
 pub(super) struct Stick {
@@ -97,6 +98,9 @@ pub(super) struct Ui {
     filter: usize,
     library_cursor: usize,
     app_cursor: usize,
+    tools_cursor: usize,
+    receive_wifi: Option<receive_wifi::View>,
+    settings_from_tools: bool,
     media_files: Vec<PathBuf>,
     media_cursor: usize,
     gallery_full: bool,
@@ -111,6 +115,11 @@ pub(super) struct Ui {
     filters: Vec<String>,
     pub(super) catalog: Catalog,
     launch_request: Option<usize>,
+    update_confirm: Option<bool>,
+    update_cursor: usize,
+    maintenance: Option<Maintenance>,
+    update_status: Option<String>,
+    update_request: Option<bool>,
     pub(super) recent: Option<usize>,
     launch_error: Option<String>,
     menu_cursor: usize,
@@ -118,6 +127,10 @@ pub(super) struct Ui {
     menu_from: f32,
     menu_since: Instant,
     search: Option<String>,
+    search_focus: bool,
+    search_edit: Option<SearchEdit>,
+    scan_focus: bool,
+    scan_view: Option<ScanView>,
     notice: Option<&'static str>,
     system: system::System,
     power: Option<power::Power>,
@@ -135,22 +148,51 @@ impl Ui {
         if let Some(id)=recent {catalog.prioritize(id);}
         let favorites=catalog.favorites();
         let filters=if catalog.imported {
-            let platforms: std::collections::BTreeSet<_>=catalog.games.iter().filter(|g|g.in_library).map(|g|g.platform.clone()).collect();
+            let mut platforms: std::collections::BTreeSet<_>=catalog.games.iter().filter(|g|g.in_library).map(|g|g.platform.clone()).collect();
+            platforms.insert("Ports".to_string());
             ["Todos".to_string(),"Favoritos".to_string()].into_iter().chain(platforms).collect()
         } else { CATEGORIES.iter().map(|name|name.to_string()).collect() };
         Self { sticks: HashMap::new(), page: Page::Home, home: Home::new(), detail_from: Page::Home, detail_id: 0,
-            filter: 0, library_cursor: 0, app_cursor: 0, media_files: Vec::new(), media_cursor:0,
-            gallery_full:false, achievements:achievement_ui::View::default(), music_request:None, music_track:None, music_paused:false, music_time:(0,None), repeat_track:false, music_status:None, favorites, filters, catalog, recent, launch_request:None, launch_error:None, menu_cursor: 0,
-            menu_open: false, menu_from: 0.0, menu_since: Instant::now(), search: None, notice: None, system: system::System::new(), power: None, restart: false, next_sound:None }
+            filter: 0, library_cursor: 0, app_cursor: 0, tools_cursor:0, receive_wifi:None, settings_from_tools:false, media_files: Vec::new(), media_cursor:0,
+            gallery_full:false, achievements:achievement_ui::View::default(), music_request:None, music_track:None, music_paused:false, music_time:(0,None), repeat_track:false, music_status:None, favorites, filters, catalog, recent, launch_request:None, update_confirm:None, update_cursor:0, maintenance:None, update_status:None, update_request:None, launch_error:None, menu_cursor: 0,
+            menu_open: false, menu_from: 0.0, menu_since: Instant::now(), search: None, search_focus:false, search_edit:None, scan_focus:false, scan_view:None, notice: None, system: system::System::new(), power: None, restart: false, next_sound:None }
     }
 
     pub(super) fn preview(&mut self, mode: &str) {
         match mode {
             "--preview-library" => self.page = Page::Library,
+            "--preview-library-rescan" => {
+                self.page=Page::Library;
+                self.system.theme=theme::Theme::Original;
+                self.open_scan();
+            },
+            "--preview-library-search" => {
+                self.page = Page::Library;
+                self.open_search();
+            },
             "--preview-library-gba" => { self.page = Page::Library; self.filter = self.filters.iter().position(|name|name=="GBA").unwrap_or(0); },
+            "--preview-ports-original" => {
+                self.page=Page::Library; self.system.theme=theme::Theme::Original;
+                self.filter=self.filters.iter().position(|name|name=="Ports").unwrap_or(0);
+            },
             "--preview-details" => self.details(self.catalog.home[0]),
             "--preview-pokemon-details" => self.details(*self.catalog.home.get(2).unwrap_or(&self.catalog.home[0])) ,
             "--preview-apps" => self.page = Page::Apps,
+            "--preview-receber-wifi" => {
+                self.page=Page::Tools;
+                self.system.theme=theme::Theme::Original;
+                self.receive_wifi=Some(receive_wifi::View::preview());
+            },
+            "--preview-ferramentas" => {
+                self.page=Page::Tools;
+                self.system.theme=theme::Theme::Original;
+            },
+            "--preview-atualizacoes" => self.page = Page::Updates,
+            "--preview-manutencao" => {
+                self.page=Page::Updates; self.update_cursor=2;
+                self.system.theme=theme::Theme::Original;
+                self.maintenance=Some(Maintenance::read());
+            },
             "--preview-galeria" => self.open_media(Page::Gallery),
             "--preview-musica" => self.open_media(Page::Music),
             "--preview-conquistas" => self.page = Page::Achievements,
@@ -166,7 +208,16 @@ impl Ui {
             "--preview-wifi" => self.system.wifi.show(),
             "--preview-power" => self.power=Some(power::Power::new()),
             "--preview-power-confirm" => self.power=Some(power::Power::preview_confirm()),
+            "--preview-recovery" => self.power=Some(power::Power::preview_recovery()),
             "--preview-settings" => self.page = Page::Settings,
+            "--preview-armazenamento" | "--preview-controle-original" => {
+                self.page=Page::Settings;
+                self.system.theme=theme::Theme::Original;
+                let storage=mode=="--preview-armazenamento";
+                for _ in 0..if storage{6}else{4}{self.system.settings_key(Keycode::Down);}
+                if !storage{self.system.settings_key(Keycode::Return);}
+            },
+
             "--preview-sobre" => {self.page=Page::Settings;for _ in 0..7{self.system.settings_key(Keycode::Down);}},
             "--preview-tema-original" | "--preview-tema-grafite" => {
                 self.page=Page::Settings;
@@ -182,6 +233,8 @@ impl Ui {
         }
     }
 
+    pub(super) fn take_update(&mut self)->Option<bool>{self.update_request.take()}
+    pub(super) fn show_update_status(&mut self, value:String){self.update_status=Some(value);}
     pub(super) fn take_music_request(&mut self)->Option<PathBuf>{self.music_request.take()}
     fn track_index(&self)->Option<usize>{
         let path=self.music_track.as_ref()?;
@@ -236,6 +289,9 @@ impl Ui {
     pub(super) fn take_launch(&mut self)->Option<usize> {self.launch_request.take()}
     pub(super) fn take_restart(&mut self) -> bool {std::mem::take(&mut self.restart)}
     pub(super) fn reset_sticks(&mut self) {self.sticks.clear();}
+    pub(super) fn show_portable_session_failure(&mut self, failed: bool) {
+        if failed {self.launch_error=Some("O jogo encerrou com erro.".into());}
+    }
     pub(super) fn finish_session(&mut self, id: usize, result: Result<(),String>) {
         match result {
             Ok(())=>{
@@ -262,10 +318,10 @@ impl Ui {
     }
 
     fn visible_games(&self) -> Vec<usize> {
-        let query = self.search.as_deref().unwrap_or("").trim().to_lowercase();
+        let query = search_key(self.search.as_deref().unwrap_or("").trim());
         self.catalog.games.iter().enumerate().filter(|(i, g)| {
             g.in_library && (match self.filter { 0 => true, 1 => self.favorites[*i], k if self.catalog.imported=>self.filters[k]==g.platform, k => g.category() == k })
-                && (query.is_empty() || g.title.to_lowercase().contains(&query))
+                && (query.is_empty() || search_key(&g.title).contains(&query))
         }).map(|(i, _)| i).collect()
     }
 
@@ -293,7 +349,7 @@ impl Ui {
         self.menu_since = now;
         self.menu_open = !self.menu_open;
         if self.menu_open {
-            self.menu_cursor = match self.page { Page::Home => 0, Page::Library | Page::Details => 1, Page::Apps | Page::Store | Page::Gallery | Page::Music | Page::Achievements => 2, Page::Settings => 4 };
+            self.menu_cursor = match self.page { Page::Home => 0, Page::Library | Page::Details => 1, Page::Apps | Page::Store | Page::Gallery | Page::Music | Page::Achievements | Page::Updates | Page::Tools => 2, Page::Settings => 4 };
         }
         self.notice = None;
     }
@@ -305,14 +361,18 @@ impl Ui {
     pub(super) fn shell_wait(&self, now: Instant) -> Option<u32> {
         self.system.quick.then(||self.system.telemetry.wait_ms(now))
             .into_iter().chain(self.system.battery.wait_ms(now))
+            .chain(self.receive_wifi.as_ref().and_then(receive_wifi::View::wait_ms))
+            .chain(self.system.audio_wait_ms(now,self.page==Page::Settings))
             .chain(self.system.wifi.backend.wait_ms(self.system.wifi_visible(self.page==Page::Settings))).min()
     }
 
     pub(super) fn refresh_shell(&mut self, now: Instant) -> bool {
+        let wifi_receive_changed=self.receive_wifi.as_mut().is_some_and(receive_wifi::View::poll);
         let battery_changed=self.system.battery.refresh(now);
         let visible=self.system.wifi_visible(self.page==Page::Settings);
         let wifi_changed=self.system.wifi.backend.tick(now,visible);
-        self.system.refresh_quick(now) || battery_changed || wifi_changed
+        let audio_changed=self.system.refresh_visible_audio(now,self.page==Page::Settings);
+        self.system.refresh_quick(now) || audio_changed || battery_changed || wifi_changed || wifi_receive_changed
     }
 
     pub(super) fn animating(&self, now: Instant) -> bool {
@@ -331,6 +391,28 @@ impl Ui {
     }
 
     pub(super) fn handle(&mut self, event: Event) -> bool {
+        if let Some(receive)=&mut self.receive_wifi {
+            match event {
+                Event::Quit{..}=>{self.receive_wifi=None;return false;},
+                Event::ControllerButtonDown{button:Button::A,..}
+                | Event::KeyDown{keycode:Some(Keycode::Return|Keycode::KpEnter),repeat:false,..}=>receive.approve(),
+                Event::ControllerButtonDown{button:Button::B,..}
+                | Event::KeyDown{keycode:Some(Keycode::Escape),repeat:false,..}=>{
+                    if receive.back(){self.receive_wifi=None;self.sticks.clear();}
+                }
+                _=>{}
+            }
+            return true;
+        }
+        if self.system.controller_test_open() {
+            if matches!(event,Event::Quit{..}) {return false;}
+            if self.system.test_controller_event(&event) {
+                // No diagnostic input leaks to tabs, app launch, or global shortcuts.
+                self.sticks.clear();
+                self.next_sound=Some(navigation_sound::Cue::Back);
+            }
+            return true;
+        }
         let event = match event {
             Event::ControllerButtonDown {which,button,..} if matches!(button, Button::Start|Button::Back) => {
                 let Some(action)=self.sticks.entry(which).or_default().menu_button(button,true) else {return true;};
@@ -345,7 +427,7 @@ impl Ui {
                     return true;
                 };
                 if matches!(axis, Axis::TriggerLeft | Axis::TriggerRight)
-                    && (self.page!=Page::Library || self.menu_open || self.system.quick || self.search.is_some()) {
+                    && (self.page!=Page::Library || self.menu_open || self.system.quick || self.search_edit.is_some() || self.scan_view.is_some()) {
                     return true;
                 }
                 key(mapped)
@@ -356,6 +438,7 @@ impl Ui {
             }
             event => event,
         };
+        let from_controller = matches!(event, Event::ControllerButtonDown { .. });
         let event = if let Event::ControllerButtonDown { button, .. } = event {
             let mapped = match button {
                 Button::LeftShoulder => Keycode::PageUp,
@@ -402,7 +485,14 @@ impl Ui {
                     power::Outcome::Stay => {},
                     power::Outcome::Close => self.power=None,
                     power::Outcome::RestartLauncher => self.restart=true,
-                    power::Outcome::ExitToOriginal => return false,
+                    power::Outcome::OpenUpdates => {
+                        self.power=None; self.update_confirm=None; self.update_status=None;
+                        self.update_cursor=0;self.maintenance=None; self.page=Page::Updates;
+                    },
+                    power::Outcome::ExitToRecovery => {
+                        crate::boot_recovery::request_exit();
+                        return false;
+                    },
                 }
             }
             return true;
@@ -419,12 +509,7 @@ impl Ui {
         }
         if !self.menu_open && self.page == Page::Library {
             if let Event::TextInput { text, .. } = &event {
-                if let Some(search) = self.search.as_mut() {
-                    if !text.contains('/') && search.chars().count() + text.chars().count() <= 32 {
-                        search.push_str(text);
-                        self.library_cursor = 0;
-                    }
-                }
+                if let Some(edit) = self.search_edit.as_mut() { edit.append(text); }
                 return true;
             }
         }
@@ -450,8 +535,16 @@ impl Ui {
             }
             return true;
         }
+        if self.page==Page::Library && self.scan_view.is_some() {
+            self.review_scan(k);
+            return true;
+        }
+        if self.page == Page::Library && self.search_edit.is_some() {
+            self.search_key(k,from_controller);
+            return true;
+        }
         if matches!(k,Keycode::Q|Keycode::E|Keycode::PageUp|Keycode::PageDown)
-            && (!(matches!(k,Keycode::Q|Keycode::E)) || !(self.page==Page::Library && self.search.is_some()) && !(self.page==Page::Store && self.system.search.is_some())) {
+            && (!(matches!(k,Keycode::Q|Keycode::E)) || !(self.page==Page::Store && self.system.search.is_some())) {
             self.switch_tab(matches!(k,Keycode::E|Keycode::PageDown));
             return true;
         }
@@ -463,18 +556,6 @@ impl Ui {
             self.notice=self.system.store_key(k);
             return true;
         }
-        if self.page == Page::Library && self.search.is_some() {
-            match k {
-                Keycode::Escape => { self.search = None; self.library_cursor = 0; }
-                Keycode::Backspace => { self.search.as_mut().unwrap().pop(); self.library_cursor = 0; }
-                Keycode::Return | Keycode::KpEnter => {
-                    if let Some(&id) = self.visible_games().get(self.library_cursor) { self.details(id); }
-                }
-                Keycode::Left | Keycode::Right | Keycode::Up | Keycode::Down => self.move_library(k),
-                _ => {}
-            }
-            return true;
-        }
         match k {
             Keycode::M | Keycode::Tab => { self.toggle_menu(); return true; }
             Keycode::F1 => { self.page = Page::Home; return true; }
@@ -483,6 +564,10 @@ impl Ui {
             Keycode::F4 => { self.page = Page::Settings; return true; }
             Keycode::F5 => { self.page = Page::Store; return true; }
             _ => {}
+        }
+        if self.page==Page::Settings && self.system.opens_power_menu(k) {
+            self.power=Some(power::Power::for_port(self.system.wifi.portable));
+            return true;
         }
         match self.page {
             Page::Home => match k {
@@ -502,12 +587,24 @@ impl Ui {
                 }
             },
             Page::Library => match k {
-                Keycode::Escape => self.page = Page::Home,
+                Keycode::Escape if self.search.is_some() => {
+                    self.search = None;
+                    self.search_focus = false;
+                    self.library_cursor = 0;
+                }
+                Keycode::Escape => { self.search_focus = false; self.page = Page::Home; }
                 Keycode::Z | Keycode::C => {
+                    self.search_focus = false;
                     self.filter = (self.filter + if k == Keycode::C { 1 } else { self.filters.len()-1 }) % self.filters.len();
                     self.library_cursor = 0;
                 }
-                Keycode::Slash => self.search = Some(String::new()),
+                Keycode::Slash => self.open_search(),
+                Keycode::Return | Keycode::KpEnter if self.search_focus && self.scan_focus => self.open_scan(),
+                Keycode::Return | Keycode::KpEnter if self.search_focus => self.open_search(),
+                Keycode::Up if self.library_cursor < 5 => self.search_focus = true,
+                Keycode::Down if self.search_focus => self.search_focus = false,
+                Keycode::Left if self.search_focus => self.scan_focus=false,
+                Keycode::Right if self.search_focus => self.scan_focus=true,
                 Keycode::Return | Keycode::KpEnter => {
                     if let Some(&id) = self.visible_games().get(self.library_cursor) { self.details(id); }
                 }
@@ -531,14 +628,61 @@ impl Ui {
                 Keycode::Escape => self.page = Page::Home,
                 Keycode::Left => self.app_cursor = self.app_cursor.saturating_sub(1),
                 Keycode::Right => self.app_cursor = (self.app_cursor+1).min(APPS.len()-1),
+                Keycode::Down if self.app_cursor<4 =>
+                    self.app_cursor=(self.app_cursor+4).min(APPS.len()-1),
+                Keycode::Up if self.app_cursor>=4 => self.app_cursor-=4,
                 Keycode::Return | Keycode::KpEnter => match self.app_cursor {
                     0=>self.open_media(Page::Gallery),
                     1=>self.open_media(Page::Music),
                     2=>{self.achievements=achievement_ui::View::default();self.page=Page::Achievements;},
                     3=>self.page=Page::Store,
+                    4=>{self.update_confirm=None;self.update_status=None;self.update_cursor=0;self.maintenance=None;self.page=Page::Updates;},
+                    5=>{self.tools_cursor=0;self.notice=None;self.page=Page::Tools;},
                     _=>{},
                 }
                 _ => {}
+            },
+            Page::Tools => match k {
+                Keycode::Escape=>{self.notice=None;self.page=Page::Apps;},
+                Keycode::Up=>{self.tools_cursor=self.tools_cursor.saturating_sub(1);self.notice=None;},
+                Keycode::Down=>{self.tools_cursor=(self.tools_cursor+1).min(5);self.notice=None;},
+                Keycode::Return | Keycode::KpEnter=>match self.tools_cursor {
+                    0=>if let Some(id)=self.recent.filter(|&id|self.catalog.can_resume(id)){
+                        // Same normal launch/validation path as opening from the library.
+                        self.details(id);
+                        self.launch_request=Some(id);
+                    }else{self.notice=Some("Nenhum jogo recente disponível");},
+                    1..=3=>{
+                        self.system.select_settings_section([4,1,6][self.tools_cursor-1]);
+                        self.settings_from_tools=true;
+                        self.page=Page::Settings;
+                    },
+                    5=>{self.receive_wifi=Some(receive_wifi::View::open());},
+                    _=>{
+                        self.update_confirm=None;self.update_status=None;self.update_cursor=2;
+                        self.maintenance=Some(Maintenance::read());
+                        self.page=Page::Updates;
+                    },
+                },
+                _=>{},
+            },
+            Page::Updates => match k {
+                Keycode::Escape if self.update_confirm.is_some()=>self.update_confirm=None,
+                Keycode::Escape if self.maintenance.is_some()=>self.maintenance=None,
+                Keycode::Escape=>self.page=Page::Apps,
+                Keycode::Up if self.update_confirm.is_none() && self.maintenance.is_none()=>self.update_cursor=(self.update_cursor+2)%3,
+                Keycode::Down if self.update_confirm.is_none() && self.maintenance.is_none()=>self.update_cursor=(self.update_cursor+1)%3,
+                Keycode::Return | Keycode::KpEnter if self.update_confirm.is_some()=>self.update_request=self.update_confirm.take(),
+                Keycode::Return | Keycode::KpEnter if self.maintenance.is_some()=>{
+                    self.maintenance=Some(Maintenance::read());
+                }
+                Keycode::Return | Keycode::KpEnter=>{
+                    self.update_status=None;
+                    if self.update_cursor==2 {self.maintenance=Some(Maintenance::read());}
+                    else if super::portable_runtime() {self.update_confirm=Some(self.update_cursor==1);}
+                    else {self.update_status=Some("Disponível apenas no portátil.".into());}
+                }
+                _=>{}
             },
             Page::Music => match k {
                 Keycode::Escape=>self.page=Page::Apps,
@@ -560,12 +704,89 @@ impl Ui {
                 _=>{},
             },
             Page::Achievements=>if !self.achievements.key(k) {self.page=Page::Apps;},
-            Page::Settings if k==Keycode::Escape && !self.system.editing() => self.page=Page::Home,
+            Page::Settings if k==Keycode::Escape && !self.system.editing() =>
+                self.page=if std::mem::take(&mut self.settings_from_tools){Page::Tools}else{Page::Home},
             Page::Settings => self.notice=self.system.settings_key(k),
             Page::Store if k==Keycode::Escape => self.page=Page::Apps,
             Page::Store => self.notice=self.system.store_key(k),
         }
         true
+    }
+
+    fn open_scan(&mut self) {
+        self.scan_view=Some(ScanView {preview:Some(self.catalog.scan_library()),
+            offset:0,confirm:false,added:None,sd2:false,sd2_error:None});
+    }
+
+    fn review_scan(&mut self,k:Keycode) {
+        let Some(view)=self.scan_view.as_mut() else{return;};
+        let count=view.preview.as_ref().map_or(0,|p|p.len());
+        match k {
+            Keycode::Escape if view.confirm => view.confirm=false,
+            Keycode::Escape => self.scan_view=None,
+            Keycode::Left | Keycode::Right if !view.confirm && view.added.is_none() => {
+                view.sd2=k==Keycode::Right;
+                view.offset=0;
+                let preview=if view.sd2 {self.catalog.preview_sd2()} else {Ok(self.catalog.scan_library())};
+                (view.preview,view.sd2_error)=match preview {
+                    Ok(p)=>(Some(p),None), Err(e)=>(None,Some(e)),
+                };
+            }
+            Keycode::Up if !view.confirm => view.offset=view.offset.saturating_sub(1),
+            Keycode::Down if !view.confirm => view.offset=(view.offset+1).min(count.saturating_sub(5)),
+            Keycode::Return | Keycode::KpEnter if view.confirm => {
+                if let Some(preview)=view.preview.take() {
+                    let added=self.catalog.apply_library_scan(preview);
+                    self.favorites.resize(self.catalog.games.len(),false);
+                    if added>0 {
+                        self.filter=0;
+                        self.search=None;
+                        self.search_focus=false;
+                        self.library_cursor=self.catalog.games.len()-added;
+                    }
+                    view.confirm=false;
+                    view.added=Some(added);
+                }
+            }
+            Keycode::Return | Keycode::KpEnter if count>0 && !view.sd2 => view.confirm=true,
+            _=>{}
+        }
+    }
+
+    fn open_search(&mut self) {
+        self.search_edit = Some(SearchEdit { text:self.search.clone().unwrap_or_default(), row:0, col:0 });
+    }
+
+    fn search_key(&mut self, k:Keycode, from_controller:bool) {
+        let Some(edit)=self.search_edit.as_mut() else { return; };
+        match k {
+            Keycode::Escape => self.search_edit=None,
+            Keycode::Backspace => { edit.text.pop(); }
+            Keycode::Left => edit.col=edit.col.saturating_sub(1),
+            Keycode::Right => edit.col=(edit.col+1).min(SEARCH_KEYS[edit.row].len()-1),
+            Keycode::Up => edit.move_row(edit.row.saturating_sub(1)),
+            Keycode::Down => edit.move_row((edit.row+1).min(SEARCH_KEYS.len()-1)),
+            Keycode::Return | Keycode::KpEnter if !from_controller => self.apply_search(),
+            Keycode::Return | Keycode::KpEnter => {
+                match SEARCH_KEYS[edit.row][edit.col] {
+                    "Buscar" => self.apply_search(),
+                    "Apagar" => { edit.text.pop(); }
+                    "Limpar" => edit.text.clear(),
+                    "Espaço" => edit.append(" "),
+                    ch => edit.append(ch),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_search(&mut self) {
+        if let Some(edit)=self.search_edit.take() {
+            let value=edit.text.trim();
+            self.search=(!value.is_empty()).then(||value.to_owned());
+            self.search_focus=false;
+            self.library_cursor=0;
+        }
     }
 
     fn move_library(&mut self, k: Keycode) {
@@ -580,6 +801,48 @@ impl Ui {
     }
 }
 
+struct ScanView {
+    preview:Option<crate::catalog::ScanResult>,
+    sd2:bool,
+    sd2_error:Option<&'static str>,
+    offset:usize,
+    confirm:bool,
+    added:Option<usize>,
+}
+
+const SEARCH_KEYS:[&[&str];5]=[
+    &["A","B","C","D","E","F","G","H","I","J"],
+    &["K","L","M","N","O","P","Q","R","S","T"],
+    &["U","V","W","X","Y","Z","0","1","2","3"],
+    &["4","5","6","7","8","9","-","'","Espaço"],
+    &["Apagar","Limpar","Buscar"],
+];
+
+struct SearchEdit { text:String, row:usize, col:usize }
+impl SearchEdit {
+    fn append(&mut self,text:&str) {
+        for ch in text.chars().take(32-self.text.chars().count()) {
+            if ch.is_alphanumeric() || matches!(ch,' ' | '-' | '\'' | '’') { self.text.push(ch); }
+        }
+    }
+    fn move_row(&mut self,row:usize) {
+        if self.row==row { return; }
+        let from=SEARCH_KEYS[self.row].len()-1;
+        let to=SEARCH_KEYS[row].len()-1;
+        self.col=(self.col*to+from/2)/from;
+        self.row=row;
+    }
+}
+
+fn search_key(text:&str)->String {
+    text.chars().flat_map(char::to_lowercase).filter_map(|ch| Some(match ch {
+        'à'|'á'|'â'|'ã'|'ä' => 'a', 'è'|'é'|'ê'|'ë' => 'e',
+        'ì'|'í'|'î'|'ï' => 'i', 'ò'|'ó'|'ô'|'õ'|'ö' => 'o',
+        'ù'|'ú'|'û'|'ü' => 'u', 'ç' => 'c', 'ñ' => 'n',
+        '\u{300}'..='\u{36f}' => return None, '’' => '\'', _ => ch,
+    })).collect()
+}
+
 macro_rules! say {
     ($c:expr,$t:expr,$s:expr,$px:expr,$bold:expr,$x:expr,$y:expr,$align:expr,$color:expr) => {
         $t.ink($c, $s, $px, $bold, Point::new($x,$y), $align, $color)?
@@ -588,6 +851,8 @@ macro_rules! say {
 
 #[path = "achievement_ui.rs"]
 mod achievement_ui;
+#[path="receive_wifi.rs"]
+mod receive_wifi;
 #[path = "system.rs"]
 mod system;
 #[path = "wifi_ui.rs"]
@@ -627,6 +892,14 @@ fn library(c: &mut Canvas<Window>, t: &mut Lettering, ui: &Ui) -> Result<(), Str
     let ids = ui.visible_games();
     let count = format!("{} {}", ids.len(), if ids.len()==1 { "jogo" } else { "jogos" });
     say!(c,t,&count,23,false,978,127,1.0,MUTED);
+    let query=ui.search.as_deref().map(|q|format!("Buscar: {}",clip(q,19)))
+        .unwrap_or_else(||"↑  Buscar jogo".to_owned());
+    let search_selected=ui.search_focus && !ui.scan_focus;
+    let scan_selected=ui.search_focus && ui.scan_focus;
+    box_focus(c,349,95,278,52,search_selected,theme::palette().selected)?;
+    say!(c,t,&clip(&query,23),20,true,363,121,0.0,if search_selected {theme::palette().accent} else {WHITE});
+    box_focus(c,640,95,204,52,scan_selected,theme::palette().selected)?;
+    say!(c,t,"Reexaminar",20,true,742,121,0.5,if scan_selected {theme::palette().accent} else {WHITE});
     let filter_start=ui.filter.saturating_sub(4).min(ui.filters.len().saturating_sub(6));
     for (slot,name) in ui.filters.iter().skip(filter_start).take(6).enumerate() {
         let i=slot+filter_start;
@@ -640,17 +913,88 @@ fn library(c: &mut Canvas<Window>, t: &mut Lettering, ui: &Ui) -> Result<(), Str
         let game = &ui.catalog.games[id];
         let x = 48+(slot%5) as i32*188;
         let y = 237+(slot/5) as i32*202;
-        box_focus(c,x,y,176,175,ui.library_cursor==cursor,rgb(game.cover))?;
+        box_focus(c,x,y,176,175,!ui.search_focus && ui.library_cursor==cursor,rgb(game.cover))?;
         let text = if ui.favorites[id] { format!("♥ {}", clip(&game.short,12)) } else {clip(&game.short,14)};
         let with_art=t.cover(c,ui.catalog.artwork(game),Rect::new(x+10,y+9,156,126))?;
         say!(c,t,&text,21,false,x+88,y+if with_art{153}else{87},0.5,WHITE);
     }
     if ids.is_empty() { say!(c,t,"Nenhum jogo nesta seleção",24,false,512,385,0.5,MUTED); }
-    if let Some(q) = ui.search.as_ref() {
-        let search: String = q.chars().take(22).collect();
-        say!(c,t,&format!("Buscar: {search}"),21,false,47,641,0.0,theme::palette().accent);
+    let right=if ui.search_focus { "← →  Escolher  ·  A  Abrir  ·  ↓ Jogos" } else if ui.search.is_some() {
+        "A  Abrir  ·  B  Limpar busca"
+    } else { "A  Abrir  ·  B  Voltar" };
+    foot(c,t,"L2/LT · R2/RT  Categorias",right)?;
+    if let Some(edit)=&ui.search_edit { search_dialog(c,t,edit)?; }
+    if let Some(view)=&ui.scan_view { scan_dialog(c,t,view)?; }
+    Ok(())
+}
+
+fn scan_dialog(c:&mut Canvas<Window>,t:&mut Lettering,view:&ScanView)->Result<(),String> {
+    let p=theme::palette();
+    rounded(c,52,87,920,582,19,p.background)?;
+    rounded(c,57,92,910,572,15,p.selected)?;
+    say!(c,t,"Reexaminar biblioteca",34,true,83,132,0.0,WHITE);
+    if let Some(total)=view.added {
+        let text=format!("{total} {} nesta sessão",if total==1 {"jogo incluído"} else {"jogos incluídos"});
+        say!(c,t,&text,29,true,83,212,0.0,WHITE);
+        say!(c,t,"O catálogo original e os saves não foram alterados.",22,false,83,260,0.0,WHITE);
+        say!(c,t,"B  Voltar para a biblioteca",22,false,83,623,0.0,WHITE);
+    } else if let Some(error)=view.sd2_error {
+        say!(c,t,"Origem: SD2",23,true,83,187,0.0,p.accent);
+        say!(c,t,error,23,false,83,270,0.0,WHITE);
+        say!(c,t,"Nenhum cartão foi montado ou alterado pelo Felivium.",22,false,83,320,0.0,WHITE);
+        say!(c,t,"← SD1  ·  → SD2 (conferir novamente)  ·  B Voltar",22,false,83,623,0.0,WHITE);
+    } else if let Some(preview)=&view.preview {
+        let source=if view.sd2 {"SD2"} else {"SD1"};
+        let text=format!("{source}: {} {} em {} {}",preview.len(),if preview.len()==1 {"novo arquivo"}else{"novos arquivos"},
+            preview.roots,if preview.roots==1 {"pasta"}else{"pastas"});
+        say!(c,t,&text,23,true,83,187,0.0,WHITE);
+        if view.confirm {
+            say!(c,t,"Incluir estes arquivos nesta sessão?",30,true,83,267,0.0,WHITE);
+            say!(c,t,"Não instala emuladores nem altera o catálogo ou saves.",22,false,83,320,0.0,WHITE);
+            say!(c,t,"A  Confirmar inclusão  ·  B  Cancelar",22,false,83,623,0.0,WHITE);
+        } else {
+            for (i,(title,platform)) in preview.labels().skip(view.offset).take(5).enumerate() {
+                let y=222+i as i32*60;
+                rounded(c,83,y,858,51,8,p.background)?;
+                say!(c,t,&clip(title,42),22,false,101,y+25,0.0,WHITE);
+                say!(c,t,&clip(platform,17),18,false,922,y+25,1.0,p.accent);
+            }
+            if preview.len()==0 {
+                say!(c,t,"Nenhuma ROM avulsa em uma rota já configurada.",22,false,83,290,0.0,WHITE);
+            }
+            let note=if view.sd2 {"Somente prévia: não inicia jogos nem altera saves."}
+                else if preview.limited {"Prévia parcial: o limite de leitura foi atingido."}
+                else {"Apenas ROMs avulsas; não lê arquivos compactados."};
+            say!(c,t,note,20,false,83,558,0.0,WHITE);
+            let hint=if view.sd2 || preview.len()==0 {"← SD1  ·  → SD2  ·  ↑ ↓ Ver lista  ·  B Voltar"}
+                else {"← SD1  ·  → SD2  ·  ↑ ↓ Ver lista  ·  A Avançar  ·  B Voltar"};
+            say!(c,t,hint,22,false,83,623,0.0,WHITE);
+        }
     }
-    foot(c,t,"L2/LT · R2/RT  Categorias","A  Abrir  ·  B  Voltar")
+    Ok(())
+}
+
+fn search_dialog(c:&mut Canvas<Window>,t:&mut Lettering,edit:&SearchEdit)->Result<(),String> {
+    let p=theme::palette();
+    rounded(c,52,87,920,582,19,p.background)?;
+    rounded(c,57,92,910,572,15,p.selected)?;
+    say!(c,t,"Buscar na biblioteca",34,true,83,132,0.0,WHITE);
+    rounded(c,82,164,860,57,9,p.background)?;
+    say!(c,t,if edit.text.is_empty() {"Digite o nome do jogo"} else {&edit.text},
+        25,true,102,192,0.0,if edit.text.is_empty(){MUTED}else{WHITE});
+    for (row,keys) in SEARCH_KEYS.iter().enumerate() {
+        let cell = 864 / keys.len() as i32;
+        for (col,label) in keys.iter().enumerate() {
+            let x=80+col as i32*cell;
+            let y=245+row as i32*65;
+            let selected=edit.row==row && edit.col==col;
+            box_focus(c,x,y,(cell-7) as u32,53,selected,p.background)?;
+            say!(c,t,label,if label.len()>2 {19}else{24},selected,
+                x+(cell-7)/2,y+26,0.5,if selected {p.accent}else{WHITE});
+        }
+    }
+    say!(c,t,"Direcional  Navegar  ·  A  Selecionar  ·  B  Cancelar",22,false,83,624,0.0,WHITE);
+    Ok(())
 }
 
 fn details(c: &mut Canvas<Window>, t: &mut Lettering, ui: &Ui) -> Result<(), String> {
@@ -662,7 +1006,7 @@ fn details(c: &mut Canvas<Window>, t: &mut Lettering, ui: &Ui) -> Result<(), Str
         c.fill_rect(Rect::new(0,y as i32,SIZE.0,4))?;
     }
     brand(c,t,46)?;
-    say!(c,t,if ui.detail_from==Page::Home {"‹ Início"} else {"‹ Biblioteca"},22,false,45,111,0.0,MUTED);
+    say!(c,t,match ui.detail_from {Page::Home=>"‹ Início",Page::Tools=>"‹ Ferramentas",_=>"‹ Biblioteca"},22,false,45,111,0.0,MUTED);
     rounded(c,48,155,249,309,15,rgb(game.cover))?;
     if !t.cover(c,ui.catalog.artwork(game),Rect::new(60,166,225,287))? {
         say!(c,t,&clip(&game.short,15),27,true,172,309,0.5,WHITE);
@@ -720,6 +1064,85 @@ fn apps(c: &mut Canvas<Window>, t: &mut Lettering, ui: &Ui) -> Result<(), String
         say!(c,t,name,22,false,x+110,y+159,0.5,WHITE);
     }
     foot(c,t,ui.notice.unwrap_or("Mídia local e progresso"),"A  Selecionar  ·  B  Voltar")
+}
+
+fn tools_page(c:&mut Canvas<Window>,t:&mut Lettering,ui:&Ui)->Result<(),String>{
+    c.set_draw_color(theme::palette().background);c.clear();
+    brand(c,t,46)?;
+    say!(c,t,"Ferramentas do sistema",42,true,45,119,0.0,WHITE);
+    for (i,(label,description)) in [
+        ("Continuar último jogo","Abre o último jogo disponível pelo Felivium, sem carregar estado à força."),
+        ("Controles","Teste botões e analógicos sem mudar o mapeamento."),
+        ("Internet","Veja a rede e abra os controles de Wi-Fi."),
+        ("Armazenamento","Confira a capacidade e o espaço livre do cartão montado."),
+        ("Manutenção","Verifique o pacote local sem instalar."),
+        ("Receber por Wi-Fi","Receba arquivos do PC após confirmar o código."),
+    ].into_iter().enumerate(){
+        let y=180+i as i32*78;
+        box_focus(c,48,y,928,67,ui.tools_cursor==i,theme::palette().panel)?;
+        say!(c,t,label,22,true,69,y+19,0.0,WHITE);
+        say!(c,t,description,17,false,69,y+47,0.0,MUTED);
+    }
+    foot(c,t,ui.notice.unwrap_or("Ferramentas locais"),"A  Abrir  ·  B  Voltar")
+}
+
+struct Maintenance {
+    portable: bool,
+    helper: bool,
+    recovery: bool,
+    package: crate::update_status::PackageState,
+}
+impl Maintenance {
+    fn read() -> Self {
+        let portable=super::portable_runtime();
+        Self {
+            portable,
+            helper:portable && std::path::Path::new("/opt/felivium/atualizar.sh").is_file(),
+            recovery:crate::boot_recovery::supervised() &&
+                std::env::var("FELIVIUM_RECOVERY_INDEPENDENT").as_deref()==Ok("1"),
+            package:crate::update_status::local_package_state(),
+        }
+    }
+}
+fn maintenance(c:&mut Canvas<Window>,t:&mut Lettering,diag:&Maintenance)->Result<(),String>{
+    c.set_draw_color(theme::palette().background); c.clear();
+    brand(c,t,46)?;
+    say!(c,t,"Manutenção",42,true,45,118,0.0,WHITE);
+    say!(c,t,"Verificações locais. Nenhuma alteração no sistema.",22,false,48,176,0.0,MUTED);
+    let version=format!("Felivium {}",env!("CARGO_PKG_VERSION"));
+    for (i,(label,value)) in [
+        ("Versão em execução",version.as_str()),
+        ("Ambiente",if diag.portable {"Portátil"} else {"Computador · simulação"}),
+        ("Pacote no cartão",diag.package.label()),
+        ("Atualizador",if diag.helper {"Presente; instalação verifica as permissões"} else {"Não disponível nesta sessão"}),
+        ("Recuperação",if diag.recovery {"Energia › Recuperação › Abrir recuperação Felivium"} else {"Use Atualizações para restaurar o launcher anterior"}),
+    ].into_iter().enumerate(){
+        let y=221+i as i32*79;
+        box_focus(c,48,y,928,69,false,theme::palette().panel)?;
+        say!(c,t,label,19,true,70,y+19,0.0,MUTED);
+        say!(c,t,value,24,true,70,y+47,0.0,WHITE);
+    }
+    foot(c,t,"Somente diagnóstico local","A  Verificar novamente  ·  B  Voltar")
+}
+
+fn updates(c:&mut Canvas<Window>,t:&mut Lettering,ui:&Ui)->Result<(),String>{
+    if let Some(diag)=&ui.maintenance {return maintenance(c,t,diag);}
+    c.set_draw_color(theme::palette().background); c.clear();
+    brand(c,t,46)?;
+    say!(c,t,"Atualizações",42,true,45,119,0.0,WHITE);
+    say!(c,t,"Jogos, capas e saves não são alterados.",23,false,48,187,0.0,WHITE);
+    for (i,label) in ["Instalar atualização do cartão","Restaurar launcher anterior","Manutenção · diagnóstico local"].into_iter().enumerate(){
+        let y=245+i as i32*92;
+        box_focus(c,48,y,928,74,ui.update_cursor==i,theme::palette().panel)?;
+        say!(c,t,label,26,true,70,y+36,0.0,WHITE);
+    }
+    if let Some(undo)=ui.update_confirm{
+        let question=if undo{"Restaurar a versão anterior do launcher?"}else{"Instalar o pacote local e reiniciar o launcher?"};
+        say!(c,t,question,22,true,48,551,0.0,WHITE);
+        return foot(c,t,"Confirme para continuar","A  Confirmar  ·  B  Cancelar");
+    }
+    if let Some(status)=&ui.update_status {say!(c,t,status.as_str(),21,false,48,551,0.0,WHITE);}
+    foot(c,t,"Pacote local assinado","A  Selecionar  ·  B  Voltar")
 }
 
 fn media_files(dir:&str,ext:&str)->Vec<PathBuf>{
@@ -903,11 +1326,14 @@ pub(super) fn render(c: &mut Canvas<Window>, t: &mut Lettering, ui: &Ui, now: In
 }
 
 fn render_current(c:&mut Canvas<Window>,t:&mut Lettering,ui:&Ui,now:Instant)->Result<(),String>{
+    if let Some(receive)=&ui.receive_wifi {receive.draw(c,t)?;c.present();return Ok(());}
     match ui.page {
         Page::Home => draw(c,t,&ui.home,&ui.catalog,ui.recent,ui.launch_error.as_deref().or(ui.notice),if ui.system.animations {now} else {now+TRANSITION})?,
         Page::Library => library(c,t,ui)?,
         Page::Details => details(c,t,ui)?,
         Page::Apps => apps(c,t,ui)?,
+        Page::Tools => tools_page(c,t,ui)?,
+        Page::Updates => updates(c,t,ui)?,
         Page::Gallery|Page::Music=>media(c,t,ui)?,
         Page::Achievements=>achievement_ui::render(c,t,&ui.achievements)?,
         Page::Settings => system::settings(c,t,&ui.system,ui.notice)?,
@@ -924,6 +1350,19 @@ fn render_current(c:&mut Canvas<Window>,t:&mut Lettering,ui:&Ui,now:Instant)->Re
 }
 
 pub(super) fn flow_test() {
+    controller_search_test();
+    controller_scan_test();
+    let mut settings = Ui::new();
+    settings.handle(key(Keycode::F4));
+    for _ in 0..5 { settings.handle(key(Keycode::Down)); }
+    settings.handle(key(Keycode::Right));
+    for _ in 0..3 { settings.handle(key(Keycode::Down)); }
+    settings.handle(key(Keycode::Return));
+    assert!(settings.power.is_some());
+    settings.handle(key(Keycode::Escape));
+    assert!(settings.power.is_none());
+    assert_eq!(settings.page,Page::Settings);
+
     let mut ui=Ui::new();
     assert!(ui.handle(key(Keycode::M)));
     assert!(ui.menu_open);
@@ -942,6 +1381,7 @@ pub(super) fn flow_test() {
     ui.handle(key(Keycode::Z));
     ui.handle(key(Keycode::Slash));
     ui.handle(Event::TextInput { timestamp:0, window_id:0, text:"chrono".into() });
+    ui.handle(key(Keycode::Return));
     assert_eq!(ui.visible_games(),vec![9]);
     ui.handle(key(Keycode::Escape));
     ui.handle(key(Keycode::F3));
@@ -1109,6 +1549,9 @@ pub(super) fn recent_test(c: &mut Canvas<Window>, t: &mut Lettering) -> Result<(
         assert!(restarted.favorites[0]);
         assert!(!restarted.favorites[1]);
         assert_eq!(restarted.catalog.home[0],1);
+        assert!(restarted.launch_error.is_none());
+        restarted.show_portable_session_failure(true);
+        assert_eq!(restarted.launch_error.as_deref(),Some("O jogo encerrou com erro."));
         render(c,t,&restarted,Instant::now())?;
         restarted.handle(Event::ControllerButtonDown {timestamp:0,which:1,button:Button::A});
         assert_eq!(restarted.take_launch(),Some(1));
@@ -1146,4 +1589,148 @@ fn music_controller_dpad_queue_and_repeat(){
     assert_eq!(ui.take_music_request(),None);
     assert_eq!(ui.music_status.as_deref(),Some("Fim da fila"));
     send(&mut ui,Button::B);assert_eq!(ui.page,Page::Apps);
+}
+
+
+#[test]
+fn aplicativos_abrem_atualizacoes_sem_executar_no_pc(){
+    let mut ui=Ui::new();
+    ui.preview("--preview-apps");
+    let dispatch=|ui:&mut Ui,k| {ui.handle(Event::KeyDown{timestamp:0,window_id:0,keycode:Some(k),
+        scancode:None,keymod:sdl2::keyboard::Mod::NOMOD,repeat:false});};
+    dispatch(&mut ui,Keycode::Down);
+    dispatch(&mut ui,Keycode::Return);
+    assert_eq!(ui.page,Page::Updates);
+    dispatch(&mut ui,Keycode::Down);
+    assert_eq!(ui.update_cursor,1);
+    dispatch(&mut ui,Keycode::Return);
+    assert_eq!(ui.take_update(),None);
+    dispatch(&mut ui,Keycode::Down);
+    assert_eq!(ui.update_cursor,2);
+    dispatch(&mut ui,Keycode::Return);
+    assert!(ui.maintenance.is_some());
+    assert_eq!(ui.maintenance.as_ref().unwrap().package,crate::update_status::PackageState::Desktop);
+    dispatch(&mut ui,Keycode::Return);
+    assert!(ui.maintenance.is_some());
+    assert_eq!(ui.take_update(),None);
+    dispatch(&mut ui,Keycode::Escape);
+    assert!(ui.maintenance.is_none());
+    assert_eq!(ui.page,Page::Updates);
+    dispatch(&mut ui,Keycode::Escape);
+    assert_eq!(ui.page,Page::Apps);
+    assert_eq!(ui.take_update(),None);
+}
+
+#[cfg_attr(test,test)]
+fn controller_search_test() {
+    let mut ui=Ui::new();
+    let press=|u:&mut Ui,button| {
+        assert!(u.handle(Event::ControllerButtonDown { timestamp:0, which:1, button }));
+    };
+    let choose=|u:&mut Ui, item:&str| {
+        let (row,col)=SEARCH_KEYS.iter().enumerate().find_map(|(r,keys)|
+            keys.iter().position(|key| *key==item).map(|c|(r,c))).unwrap();
+        while u.search_edit.as_ref().unwrap().row<row { press(u,Button::DPadDown); }
+        while u.search_edit.as_ref().unwrap().row>row { press(u,Button::DPadUp); }
+        while u.search_edit.as_ref().unwrap().col<col { press(u,Button::DPadRight); }
+        while u.search_edit.as_ref().unwrap().col>col { press(u,Button::DPadLeft); }
+        press(u,Button::A);
+    };
+    press(&mut ui,Button::RightShoulder);
+    assert_eq!(ui.page,Page::Library);
+    press(&mut ui,Button::DPadUp);
+    assert!(ui.search_focus);
+    press(&mut ui,Button::A);
+    assert!(ui.search_edit.is_some());
+    for item in ["C","H","R","O","N","O","Espaço","Apagar","Buscar"] { choose(&mut ui,item); }
+    assert_eq!(ui.search.as_deref(),Some("CHRONO"));
+    assert_eq!(ui.visible_games(),vec![9]);
+    press(&mut ui,Button::A);
+    assert_eq!(ui.page,Page::Details);
+    assert!(ui.game().title.contains("Chrono"));
+    press(&mut ui,Button::B);
+    press(&mut ui,Button::DPadUp);
+    press(&mut ui,Button::A);
+    choose(&mut ui,"Limpar");
+    choose(&mut ui,"Z");
+    press(&mut ui,Button::B);
+    assert_eq!(ui.search.as_deref(),Some("CHRONO"));
+    press(&mut ui,Button::B);
+    assert!(ui.search.is_none());
+    assert_eq!(ui.visible_games().len(),10);
+    assert_eq!(search_key("Pokémon — João"), "pokemon — joao");
+}
+
+#[cfg_attr(test,test)]
+fn controller_scan_test() {
+    let root=std::env::temp_dir().join(format!("felivium-rescan-ui-{}",std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join("nes")).unwrap();
+    for entry in ["nes/base.nes","nes/novo.nes","core.so"] {
+        std::fs::write(root.join(entry),b"fixture").unwrap();
+    }
+    let manifest=serde_json::json!({"home":["base"],"imported":true,"games":[{
+        "id":"base","title":"Base","short":"Base","lines":["Base",""],
+        "category":"other","platform":"NES","genre":"Aventura","year":1990,"cover":[3,2,1],
+        "launch":{"kind":"retroarch","rom":"nes/base.nes","core":"core.so"}
+    }]});
+    let path=root.join("catalogo.json");
+    std::fs::write(&path,manifest.to_string()).unwrap();
+    let mut ui=Ui::with_catalog(Catalog::load(Some(&path)).unwrap());
+    let press=|u:&mut Ui,button| {
+        assert!(u.handle(Event::ControllerButtonDown { timestamp:0, which:1, button }));
+    };
+    press(&mut ui,Button::RightShoulder);
+    press(&mut ui,Button::DPadUp);
+    press(&mut ui,Button::DPadRight);
+    press(&mut ui,Button::A);
+    assert_eq!(ui.scan_view.as_ref().unwrap().preview.as_ref().unwrap().len(),1);
+    assert_eq!(ui.catalog.games.len(),1);
+    press(&mut ui,Button::DPadRight);
+    assert!(ui.scan_view.as_ref().unwrap().sd2);
+    press(&mut ui,Button::A);
+    assert!(!ui.scan_view.as_ref().unwrap().confirm);
+    assert_eq!(ui.catalog.games.len(),1);
+    press(&mut ui,Button::DPadLeft);
+    assert!(!ui.scan_view.as_ref().unwrap().sd2);
+    press(&mut ui,Button::A);
+    assert!(ui.scan_view.as_ref().unwrap().confirm);
+    press(&mut ui,Button::B);
+    assert_eq!(ui.catalog.games.len(),1);
+    press(&mut ui,Button::A);
+    press(&mut ui,Button::A);
+    assert_eq!(ui.scan_view.as_ref().unwrap().added,Some(1));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),manifest.to_string());
+    press(&mut ui,Button::B);
+    assert!(ui.scan_view.is_none());
+    press(&mut ui,Button::A);
+    assert_eq!(ui.page,Page::Details);
+    assert_eq!(ui.game().title,"novo");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ferramentas_nativas_funcionam_sem_configurar_o_resgate_legado(){
+    let mut ui=Ui::new();
+    ui.page=Page::Apps;
+    ui.app_cursor=1;
+    ui.handle(key(Keycode::Down));
+    assert_eq!(ui.app_cursor,5);
+    ui.handle(key(Keycode::Return));
+    assert_eq!(ui.page,Page::Tools);
+    ui.handle(key(Keycode::Return));
+    assert_eq!(ui.take_launch(),None);
+    for expected in [4,1,6]{
+        ui.handle(key(Keycode::Down));
+        ui.handle(key(Keycode::Return));
+        assert_eq!(ui.page,Page::Settings);
+        assert_eq!(ui.system.current_section(),expected);
+        ui.handle(key(Keycode::Escape));
+        assert_eq!(ui.page,Page::Tools);
+    }
+    ui.handle(key(Keycode::Down));
+    ui.handle(key(Keycode::Return));
+    assert_eq!(ui.page,Page::Updates);
+    assert!(ui.maintenance.is_some());
+    assert_eq!(ui.take_update(),None);
 }
